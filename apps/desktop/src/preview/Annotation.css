@@ -1,0 +1,134 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--t3-font-sans);
+  --font-mono: var(--t3-font-mono);
+  --color-background: var(--t3-background);
+  --color-foreground: var(--t3-foreground);
+  --color-popover: var(--t3-popover);
+  --color-popover-foreground: var(--t3-popover-foreground);
+  --color-primary: var(--t3-primary);
+  --color-primary-foreground: var(--t3-primary-foreground);
+  --color-muted: var(--t3-muted);
+  --color-muted-foreground: var(--t3-muted-foreground);
+  --color-accent: var(--t3-accent);
+  --color-accent-foreground: var(--t3-accent-foreground);
+  --color-border: var(--t3-border);
+  --color-input: var(--t3-input);
+  --color-ring: var(--t3-ring);
+  --radius-sm: calc(var(--t3-radius) - 4px);
+  --radius-md: calc(var(--t3-radius) - 2px);
+  --radius-lg: var(--t3-radius);
+  --radius-xl: calc(var(--t3-radius) + 4px);
+  --radius-2xl: calc(var(--t3-radius) + 8px);
+}
+
+:host {
+  --t3-font-sans:
+    "DM Sans Variable", "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui,
+    sans-serif;
+  --t3-font-mono:
+    "SF Mono", "SFMono-Regular", "JetBrains Mono", Consolas, "Liberation Mono", Menlo, monospace;
+  --t3-radius: 0.625rem;
+  --t3-background: #ffffff;
+  --t3-foreground: #141414;
+  --t3-popover: #f5f5f5;
+  --t3-popover-foreground: #141414;
+  --t3-primary: #000000;
+  --t3-primary-foreground: #ffffff;
+  --t3-destructive: #000000;
+  --t3-muted: rgb(0 0 0 / 5%);
+  --t3-muted-foreground: #525252;
+  --t3-accent: rgb(0 0 0 / 7%);
+  --t3-accent-foreground: #000000;
+  --t3-border: rgb(0 0 0 / 12%);
+  --t3-input: rgb(0 0 0 / 15%);
+  --t3-ring: #000000;
+  color: var(--t3-foreground);
+  font-family: var(--t3-font-sans);
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--t3-border);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--t3-ring) 72%, transparent);
+  outline-offset: -2px;
+}
+
+/* Only the controls inside this shadow tree belong to the application. */
+:host([data-monochrome]) * {
+  border-width: 0 !important;
+  box-shadow: none !important;
+  outline: none !important;
+  accent-color: var(--t3-primary);
+  scrollbar-color: var(--t3-muted-foreground) transparent;
+}
+
+:host([data-monochrome]) [data-annotation-panel] {
+  background: var(--t3-popover);
+  backdrop-filter: none;
+}
+
+:host([data-monochrome]) [data-annotation-highlight] {
+  background: rgb(120 120 120 / 30%) !important;
+}
+
+:host([data-monochrome]) button[aria-pressed="true"] {
+  background: var(--t3-accent);
+  color: var(--t3-primary);
+}
+
+:host([data-monochrome]) [data-annotation-panel] > button[aria-pressed="true"]::before {
+  content: "●";
+  font-size: 0.65em;
+  margin-right: 0.4em;
+}
+
+:host([data-monochrome]) input[type="color"]::-webkit-color-swatch {
+  border: 0;
+  filter: grayscale(1);
+}
+
+:host([data-monochrome]) :is(input, textarea)::placeholder {
+  color: var(--t3-muted-foreground);
+}
+
+:host([data-monochrome]) :is(button, input, select, textarea):focus-visible,
+:host([data-monochrome]) button.bg-primary,
+:host([data-monochrome]) [data-error],
+:host([data-monochrome]) ::selection {
+  background: var(--t3-primary) !important;
+  color: var(--t3-primary-foreground) !important;
+}
+
+:host([data-monochrome]) :is(input, textarea):focus-visible::placeholder,
+:host([data-monochrome]) input:focus-visible + span {
+  color: var(--t3-primary-foreground);
+}
+
+:host([data-monochrome]) :focus-visible::selection {
+  background: var(--t3-primary-foreground) !important;
+  color: var(--t3-primary) !important;
+}
+
+:host([data-monochrome]) [data-error]::before {
+  content: "! ";
+}
+
+/* Utility display classes must not override the native hidden state. */
+[hidden] {
+  display: none !important;
+}

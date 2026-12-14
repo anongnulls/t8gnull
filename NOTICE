@@ -1,0 +1,45 @@
+t8gnull
+Copyright (c) 2026 T3 Tools Inc. (upstream pingdotgg/t3code)
+Copyright (c) 2026 t8gnull contributors (fork modifications)
+
+This project is an independent, unofficial community fork of pingdotgg/t3code
+(baseline v0.1.15, commit 4a68c84103da3859d8b363a009216590b1b795ed). It is not
+affiliated with, endorsed by, or sponsored by T3 Tools, Inc., Anthropic PBC,
+OpenAI, Google, Meta, xAI, or any other provider. All product names, logos,
+and trademarks remain the property of their respective owners.
+
+1. Source-Only Distribution & Non-Redistributable Local Build Notice
+--------------------------------------------------------------------
+t8gnull is distributed strictly as source code. No official prebuilt binaries,
+installers, .app bundles, npm packages, PyPI packages, crates.io packages, or
+Homebrew casks are published or distributed.
+
+When you build t8gnull locally from source, your local build outputs (including
+a locally built macOS t8gnull.app bundle) incorporate third-party components
+governed by their own licenses and terms, including:
+- @anthropic-ai/claude-agent-sdk (Copyright (c) Anthropic PBC, All rights
+  reserved; governed by Anthropic's Commercial / SDK Terms of Service). This
+  package is kept externalized and unmodified in node_modules with Anthropic's
+  verbatim LICENSE.md and with bundled platform binary optionalDependencies
+  stripped. Locally built .app bundles that include node_modules are strictly
+  for personal local use and are NOT redistributable.
+- Electron / Chromium (MIT / BSD-3-Clause, including dynamically linked
+  LGPL-2.1-or-later libffmpeg.dylib; see LICENSE.electron.txt and
+  LICENSES.chromium.html in local Electron builds).
+- Node.js runtime helper (MIT; see NODE_LICENSE.txt).
+
+2. Apache-2.0 & Third-Party Attribution Propagation
+---------------------------------------------------
+- @pierre/words and @pierre/wat-tools (Apache-2.0):
+  Copyright 2025 Pierre Computer Company.
+  Built locally from vendored sources under apps/web/deps/words.
+- Additional third-party license texts, weak-copyleft source availability
+  pointers (including MPL-2.0 dev tool lightningcss and SIL OFL 1.1 font
+  notices), and provider Terms of Service boundaries are listed in
+  THIRD_PARTY_LICENSES.txt.
+
+3. OAuth Credentials & Provider Boundaries
+------------------------------------------
+t8gnull does not ship or reuse upstream OAuth client credentials or spoofed
+first-party client headers. Each local provider integration uses your own
+locally configured CLI, subscription session, or explicit API credentials.

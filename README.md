@@ -1,0 +1,65 @@
+# t8gnull
+
+> **Unofficial Community Fork & Non-Affiliation Notice:** `t8gnull` is an independent, unofficial [MIT-licensed](LICENSE) community fork of [pingdotgg/t3code](https://github.com/pingdotgg/t3code) (upstream copyright T3 Tools, Inc.). It is not affiliated with, endorsed by, or sponsored by T3 Tools, Inc. or any model provider.
+
+> **100% Source-Only — Zero Prebuilt Binaries — No Official npm, PyPI, crates.io, or Homebrew Packages:** The only canonical source repository is `https://github.com/tenignull/t8gnull`. Do not install prebuilt binaries or third-party package registry listings claiming to be `t8gnull`. Verify signed Git commits and tags locally with `git verify-tag` / `git verify-commit` (never GitHub `/archive/*.tar.gz` tarballs) against the maintainer SSH signing key fingerprint `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs`.
+
+> **Non-Redistributable Local `.app` Build Notice:** Local builds from source install third-party dependencies including `@anthropic-ai/claude-agent-sdk` (unmodified, externalized in `node_modules` with Anthropic's verbatim `LICENSE.md`, governed by Anthropic Commercial / SDK Terms) and Electron/Chromium (including LGPL-2.1+ `libffmpeg.dylib`). Locally built `.app` bundles are for personal local use only and must not be redistributed. See [NOTICE](NOTICE) and [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
+
+A coding workspace for the browser and Electron. A local Node.js server manages agent sessions, Git worktrees, and terminals.
+
+## Build and run from source
+
+Prerequisites for building locally on macOS or Linux:
+
+- Use Git, Bash, just 1.59.0, Node.js 26.15.0, pnpm 12.26.0, curl, tar with xz support and either shasum or sha256sum.
+- On macOS use Xcode Command Line Tools and `sandbox-exec`, plus Rust with Cargo and a matching macOS target.
+- Linux checks need GCC, `iproute2`, `util-linux`, `strace` and permission to use user and network namespaces. Install `pkg-config` and `libsecret-1-dev` on Debian or Ubuntu.
+
+```sh
+git clone https://github.com/tenignull/t8gnull.git
+cd t8gnull
+just install
+just build
+just check
+case "$(uname -s)-$(node -p process.arch)" in
+  Darwin-arm64) open release/mac-arm64/t8gnull.app ;;
+  Darwin-x64) open release/mac/t8gnull.app ;;
+  Linux-*) node apps/server/dist/bin.mjs ;;
+esac
+```
+
+`just install` resolves locked dependencies and builds from source. Allow network access for dependencies and build tools. Use `just build` for subsequent builds. `just check` rebuilds and runs the static and runtime checks.
+
+The terminal build uses Zig 0.17.0. Set `GHOSTTY_ZIG` to an existing executable or let the build download the pinned toolchain. It also fetches the pinned terminal source and Zig dependencies. To supply the source locally, point `GHOSTTY_SOURCE_DIR` at a Git checkout containing the [required commit](native/libghostty-vt/VERSION).
+
+The macOS build writes `release/mac-arm64/t8gnull.app` on Apple silicon and `release/mac/t8gnull.app` on Intel. To create a command link, set `T8GNULL_BIN_DIR` before `just install`. To copy the app on macOS, set `T8GNULL_APP_INSTALL_DIR`. Choose unused destinations. Keep the checkout in place for linked commands.
+
+For full build, linking, offline and troubleshooting steps, see [docs/INSTALL.md](docs/INSTALL.md). For remote SSH host setup, see [docs/SSH.md](docs/SSH.md).
+
+## First use
+
+- Run `node apps/server/dist/bin.mjs` to open the browser on either platform. Add `serve` for a foreground server without a browser. Keep pairing details private.
+- Open a trusted project. Configure a provider in Settings and review its executable, sign-in method and workspace access before starting a turn. Native controls such as the desktop folder picker require the app.
+- The [driver list](apps/server/src/provider/builtInDrivers.ts) includes Codex, Claude, Antigravity, Muse, Grok Build and Kiro. Have a compatible client available. Use a local `agy` executable for Antigravity. The [Grok Build adapter](packages/provider-cursor/src/server/sdk.ts) needs a separately installed `@cursor/sdk`. Set `T8GNULL_CURSOR_SDK_PATH` to its location.
+- Every built-in provider driver runs with an isolated synthetic `HOME`, `XDG_*`, and `TMPDIR` under `<T8GNULL_HOME>/providers/<driver>/` (extra instances under `instances/<sha256>`), and vendor CLI installers write to `<T8GNULL_HOME>/tools/bin`. Choose a custom provider home path or instance environment override only if you intentionally want a driver to read another directory.
+- Provider subprocesses start from a bare environment allowlist that strips ambient provider/cloud credentials and host toolchain variables by default. Set `T8GNULL_ALLOW_AMBIENT_AUTH=1` before starting the server only if you explicitly want subprocesses to inherit ambient provider or cloud authentication variables. See [PRIVACY_AUDIT.md](PRIVACY_AUDIT.md#request-controls).
+- The remote ACP registry is disabled. Local ACP integration, managed downloads and cross-provider handoffs remain unverified.
+- For custom worktree commands in `t8gnull.json`, review the script before approving it. Update any earlier variable names to `T8GNULL_PROJECT_ROOT`, `T8GNULL_WORKTREE_ROOT`, `T8GNULL_WORKTREE_PROJECT_PATH`, `T8GNULL_WORKTREE_BRANCH`, `T8GNULL_WORKTREE_BASE` and `T8GNULL_WORKTREE_REPOSITORIES`. Setup and teardown scripts can use `T8GNULL_WORKTREE_PATH`. To select an interactive shell use `T8GNULL_TERMINAL_SHELL`. Existing project files and scripts are left untouched.
+- If you maintain a tool allowlist, review the built-in MCP server names `0-local` and `0-local-direct` and the tools you intend to allow. Restart active sessions after changing provider policy.
+- For a Codex subscription, open **Settings → Providers → Codex**, select **Use existing CLI** and confirm the provider home belongs to the intended account. In-app managed sign-in lacks the helper required to run a task. A saved account or a successful sign-in alone does not establish that the account can run a task.
+- Use Git locally or choose an explicit fetch or pull. The built-in remote hosting adapters are absent, so their account sign-in, issue lookup and pull request tools are unavailable.
+- Device automation and the built-in feedback submission tool are unavailable. To report a problem, follow [the reporting guide](SECURITY.md).
+- The fork omits the mobile clients, hosted relay, desktop updater and bundled Jira and Linear integrations. Rebuild from source to update.
+
+## Profiles and network controls
+
+Set `T8GNULL_HOME` to store configuration and state outside the default `~/.t8gnull` directory. Keep profile directories and diagnostic logs private; changing `T8GNULL_HOME` only relocates state and does not sandbox process permissions.
+
+Once you start a turn or run a tool, the configured provider, CLI, or preview page handles its own requests and can receive prompts, files, and tool output. See [PRIVACY_AUDIT.md](PRIVACY_AUDIT.md) for the request controls, covered surfaces, and automated check boundaries, and [SECURITY.md](SECURITY.md) for private issue reporting.
+
+## Source and license
+
+`t8gnull` is an independent [MIT-licensed](LICENSE) fork of [pingdotgg/t3code](https://github.com/pingdotgg/t3code). The recorded upstream baseline `v0.1.15` is `4a68c84103da3859d8b363a009216590b1b795ed` (tracked in [gnull-contract.json](gnull-contract.json) and [strip-manifest.json](strip-manifest.json) under `scrubbed-baseline` history mode).
+
+[Build reference](AGENTS.md) · [Architecture](ARCHITECTURE.md) · [Performance](PERF_LEDGER.md) · [Notice](NOTICE) · [Contributing](CONTRIBUTING.md) · [Third-party notices](THIRD_PARTY_LICENSES.txt)

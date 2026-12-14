@@ -1,0 +1,58 @@
+import type { ShortcutKeyboardLayoutMap } from "@t3tools/shared/keybindings";
+
+interface KeyboardLayoutSource extends Partial<
+  Pick<EventTarget, "addEventListener" | "removeEventListener">
+> {
+  getLayoutMap(): Promise<ShortcutKeyboardLayoutMap>;
+}
+
+let keyboardLayoutMap: ShortcutKeyboardLayoutMap | undefined;
+let lastKnownLayout: ShortcutKeyboardLayoutMap | undefined;
+
+// Terminal key encoding can retain the printed key after a transient focus error.
+// A real layout change invalidates both maps immediately.
+export function getLastKnownKeyboardLayoutMap() {
+  return lastKnownLayout;
+}
+
+export function getKeyboardLayoutMap() {
+  return keyboardLayoutMap;
+}
+
+// Option changes event.key to a symbol on macOS; the layout map recovers the
+// letter printed on that key without assuming a US physical layout.
+export function trackKeyboardLayout(
+  keyboard = (navigator as Navigator & { keyboard?: KeyboardLayoutSource }).keyboard,
+  focusTarget: EventTarget | undefined = typeof window === "undefined" ? undefined : window,
+) {
+  let revision = 0;
+  const refresh = async (clearMap: boolean) => {
+    const request = ++revision;
+    if (clearMap) {
+      keyboardLayoutMap = undefined;
+      lastKnownLayout = undefined;
+    }
+    try {
+      const layout = await keyboard?.getLayoutMap();
+      if (request === revision) {
+        keyboardLayoutMap = layout;
+        lastKnownLayout = layout;
+      }
+    } catch {
+      // Unsupported or permission-blocked browsers keep the existing fallback.
+      if (request === revision) keyboardLayoutMap = undefined;
+    }
+  };
+  const onLayoutChange = () => void refresh(true);
+  const onFocus = () => void refresh(false);
+  void refresh(true);
+  keyboard?.addEventListener?.("layoutchange", onLayoutChange);
+  focusTarget?.addEventListener("focus", onFocus);
+  return () => {
+    revision++;
+    keyboardLayoutMap = undefined;
+    lastKnownLayout = undefined;
+    keyboard?.removeEventListener?.("layoutchange", onLayoutChange);
+    focusTarget?.removeEventListener("focus", onFocus);
+  };
+}
