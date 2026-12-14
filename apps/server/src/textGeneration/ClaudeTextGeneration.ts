@@ -14,7 +14,9 @@ import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { sanitizeAgentChildEnv } from "@t3tools/shared/brand";
 
+import { ensureIsolatedMacOsKeychainSync } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   normalizeCliError,
   toJsonSchemaObject,
@@ -362,6 +364,14 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         ],
         { env: childEnvironment },
       );
+      const platform = yield* HostProcess.Platform;
+      if (platform === "darwin" && childEnvironment.HOME?.trim()) {
+        ensureIsolatedMacOsKeychainSync(childEnvironment.HOME, {
+          platform,
+          forceUnlock: true,
+          createHomeDir: true,
+        });
+      }
       const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
         env: childEnvironment,
         cwd: workingDirectory,

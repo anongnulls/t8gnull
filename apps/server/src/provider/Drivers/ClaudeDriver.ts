@@ -171,8 +171,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const claudeLogin = yield* claudeCliLogin(
       yield* makeClaudeEnvironment(effectiveConfig, processEnv, instanceId),
     );
+    const isolatedHomePath = processEnv.HOME?.trim() || null;
     const runtimePaths = claudeLogin.environment.CLAUDE_CONFIG_DIR
-      ? { homePath: claudeLogin.environment.CLAUDE_CONFIG_DIR, shadowHomePath: null }
+      ? {
+          homePath: claudeLogin.environment.CLAUDE_CONFIG_DIR,
+          shadowHomePath: null,
+          ...(isolatedHomePath !== null ? { isolatedHomePath } : {}),
+        }
       : undefined;
     const stampInstanceIdentity = withInstanceIdentity({
       instanceId,

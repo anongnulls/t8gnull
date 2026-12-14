@@ -18,7 +18,22 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import * as ProviderHost from "./ProviderHost.ts";
+import {
+  ensureIsolatedMacOsKeychainSync,
+  invalidateIsolatedMacOsKeychainCache,
+  ISOLATED_MACOS_KEYCHAIN_FILENAME,
+  resetIsolatedMacOsKeychainCache,
+  resolveIsolatedMacOsKeychainPaths,
+} from "./isolatedMacOsKeychain.ts";
 import { expandHomePath, expandHomeVariable } from "./pathExpansion.ts";
+
+export {
+  ensureIsolatedMacOsKeychainSync,
+  invalidateIsolatedMacOsKeychainCache,
+  ISOLATED_MACOS_KEYCHAIN_FILENAME,
+  resetIsolatedMacOsKeychainCache,
+  resolveIsolatedMacOsKeychainPaths,
+};
 
 export interface IsolatedProviderPaths {
   readonly rootDir: string;
@@ -210,11 +225,14 @@ export function buildIsolatedHarnessEnv(options: BuildIsolatedHarnessEnvOptions)
     options.instanceId,
     options.isDefault,
   );
+  const preserveMacOsUser = platform === "darwin" && options.preserveMacOsUser === true;
   if (options.ensureDirectories !== false) {
     ensureIsolatedProviderPathsSync(paths);
+    if (preserveMacOsUser) {
+      ensureIsolatedMacOsKeychainSync(paths.homeDir, { platform });
+    }
   }
 
-  const preserveMacOsUser = platform === "darwin" && options.preserveMacOsUser === true;
   const allowAmbientAuth = options.allowAmbientAuth ?? isAmbientAuthAllowed(rawBaseEnv);
   const bare: NodeJS.ProcessEnv = buildBareChildEnv(scrubbedBaseEnv, {
     platform,

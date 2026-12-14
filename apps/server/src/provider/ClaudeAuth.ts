@@ -5,6 +5,7 @@ import {
 } from "@t3tools/contracts";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
+import { ensureIsolatedMacOsKeychainSync } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
 import { claudeCliLogin } from "./Drivers/ClaudeConfigDirectory.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -131,6 +132,13 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
     env: NodeJS.ProcessEnv,
     cwd: string,
   ) {
+    const isolatedHome = env.HOME?.trim();
+    if (platform === "darwin" && isolatedHome) {
+      yield* fileSystem
+        .makeDirectory(isolatedHome, { recursive: true, mode: 0o700 })
+        .pipe(Effect.ignore);
+      ensureIsolatedMacOsKeychainSync(isolatedHome, { platform, forceUnlock: true });
+    }
     const command = yield* resolveSpawnCommand(
       options.binaryPath,
       login.native ? ["--safe-mode", ...args] : args,

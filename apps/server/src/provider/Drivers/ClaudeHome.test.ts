@@ -240,6 +240,29 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
       expect(turnMessage).toContain("run `claude auth login`");
       expect(turnMessage).not.toContain("CLAUDE_CONFIG_DIR");
     });
+
+    it("includes isolated HOME alongside CLAUDE_CONFIG_DIR on macOS only", () => {
+      const darwinMsg = claudeSignedOutMessage({
+        configDir: "/tmp/example/.t8gnull/providers/claude",
+        isolatedHomeDir: "/tmp/example/.t8gnull/providers/claude/home",
+        cwd: "/tmp/project",
+        platform: "darwin",
+      });
+      expect(darwinMsg).toContain(
+        "`HOME=/tmp/example/.t8gnull/providers/claude/home CLAUDE_CONFIG_DIR=/tmp/example/.t8gnull/providers/claude claude auth login`",
+      );
+
+      const linuxMsg = claudeSignedOutMessage({
+        configDir: "/tmp/example/.t8gnull/providers/claude",
+        isolatedHomeDir: "/tmp/example/.t8gnull/providers/claude/home",
+        cwd: "/tmp/project",
+        platform: "linux",
+      });
+      expect(linuxMsg).toContain(
+        "`CLAUDE_CONFIG_DIR=/tmp/example/.t8gnull/providers/claude claude auth login`",
+      );
+      expect(linuxMsg).not.toContain("HOME=");
+    });
   });
 
   it.effect("restores USER on macOS so Keychain lookup succeeds under synthetic HOME", () =>

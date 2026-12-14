@@ -80,7 +80,11 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
 import {
+  ensureIsolatedMacOsKeychainSync,
+  ensureIsolatedProviderPathsSync,
   mergeProviderInstanceEnvironment,
+  resolveForkBaseDir,
+  resolveIsolatedProviderPaths,
   withVendorCliInstallPath,
 } from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
@@ -2043,6 +2047,29 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
       resolved = yield* makeClaudeEnvironment(config.value, resolved, providerInstanceId).pipe(
         Effect.provideService(Path.Path, input.path),
       );
+    }
+    const platform = yield* HostProcess.Platform;
+    if (platform === "darwin") {
+      const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+      const baseDir = resolveForkBaseDir(
+        yield* HostProcess.Environment,
+        yield* HostProcess.HomeDirectory,
+        Option.isSome(serverConfig) ? serverConfig.value.baseDir : undefined,
+      );
+      const isDefault = providerInstanceId === "claudeAgent";
+      const isolatedPaths = resolveIsolatedProviderPaths(
+        baseDir,
+        "claude",
+        providerInstanceId,
+        isDefault,
+      );
+      ensureIsolatedProviderPathsSync(isolatedPaths);
+      const keychainHome = resolved.HOME?.trim() || isolatedPaths.homeDir;
+      ensureIsolatedMacOsKeychainSync(keychainHome, {
+        platform,
+        forceUnlock: true,
+        createHomeDir: true,
+      });
     }
   }
   if (vendorCli) {

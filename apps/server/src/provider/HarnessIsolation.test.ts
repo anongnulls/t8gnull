@@ -297,6 +297,33 @@ describe("Harness isolation sentinel-leak regression suite", () => {
           claudeDefaultEnv.CLAUDE_CONFIG_DIR,
           path.join(baseDir, "providers", "claude"),
         );
+        if (HostProcess.Platform.defaultValue() === "darwin") {
+          assert.isTrue(
+            yield* fs.exists(
+              path.join(claudeDefaultPaths.homeDir, "Library", "Keychains", "isolated.keychain-db"),
+            ),
+          );
+          assert.isTrue(
+            yield* fs.exists(
+              path.join(
+                claudeDefaultPaths.homeDir,
+                "Library",
+                "Preferences",
+                "com.apple.security.plist",
+              ),
+            ),
+          );
+          assert.isFalse(
+            yield* fs.exists(
+              path.join(
+                resolveIsolatedProviderPaths(baseDir, "codex", undefined, true).homeDir,
+                "Library",
+                "Keychains",
+                "isolated.keychain-db",
+              ),
+            ),
+          );
+        }
         assert.strictEqual(
           yield* defaultClaudeHome(path, "claude-extra").pipe(
             withHost({ ...hostEnv, T8GNULL_HOME: baseDir }),

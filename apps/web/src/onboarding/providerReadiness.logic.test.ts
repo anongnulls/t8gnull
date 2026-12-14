@@ -153,4 +153,33 @@ describe("resolveOnboardingProviderLoginCommand", () => {
       resolveOnboardingProviderLoginCommand(winCodex, DEFAULT_SERVER_SETTINGS, "windows"),
     ).toBe("$env:CODEX_HOME='C:\\Users\\Alice\\.t8gnull\\providers\\codex'; codex login");
   });
+
+  it("prefixes isolated HOME alongside CLAUDE_CONFIG_DIR on macOS when isolatedHomePath is provided", () => {
+    const isolatedClaudeWithHome: ServerProvider = {
+      ...readyCodex,
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      runtimePaths: {
+        homePath: "/tmp/example/.t8gnull/providers/claude",
+        shadowHomePath: null,
+        isolatedHomePath: "/tmp/example/.t8gnull/providers/claude/home",
+      },
+    };
+    expect(
+      resolveOnboardingProviderLoginCommand(
+        isolatedClaudeWithHome,
+        DEFAULT_SERVER_SETTINGS,
+        "darwin",
+      ),
+    ).toBe(
+      "HOME=/tmp/example/.t8gnull/providers/claude/home CLAUDE_CONFIG_DIR=/tmp/example/.t8gnull/providers/claude claude auth login",
+    );
+    expect(
+      resolveOnboardingProviderLoginCommand(
+        isolatedClaudeWithHome,
+        DEFAULT_SERVER_SETTINGS,
+        "linux",
+      ),
+    ).toBe("CLAUDE_CONFIG_DIR=/tmp/example/.t8gnull/providers/claude claude auth login");
+  });
 });
