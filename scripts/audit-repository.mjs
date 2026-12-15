@@ -594,7 +594,7 @@ export function evaluateSpdxTier3(expr) {
       continue;
     }
     const rest = s.slice(i);
-    const opMatch = /^(AND|OR)(?=\s|\(|$)/.exec(rest);
+    const opMatch = /^(AND|OR)(?=\s|\(|\)|$)/.exec(rest);
     if (opMatch) {
       tokens.push({ type: opMatch[1], value: opMatch[1] });
       i += opMatch[1].length;
@@ -604,32 +604,47 @@ export function evaluateSpdxTier3(expr) {
     while (i < s.length && s[i] !== "(" && s[i] !== ")") {
       if (/\s/.test(s[i])) {
         const afterWs = s.slice(i).replace(/^\s+/, "");
-        if (/^(?:AND|OR)(?=\s|\(|$)/.test(afterWs)) break;
+        if (/^(?:AND|OR)(?=\s|\(|\)|$)/.test(afterWs)) break;
       }
       i++;
     }
     const word = s.slice(start, i).trim();
     if (word) tokens.push({ type: "CLAUSE", value: word });
   }
-  if (tokens.length === 0) return { status: "ok", token: "" };
+  if (tokens.length === 0) return { status: "hard-tier3", token: s };
 
+  const failClosed = (token) => ({ status: "hard-tier3", token: token || s });
   let pos = 0;
+  let malformed = false;
   const peek = () => tokens[pos];
   const parsePrimary = () => {
     const tok = peek();
-    if (!tok) return { status: "ok", token: "" };
+    if (!tok) {
+      malformed = true;
+      return failClosed("unexpected EOF");
+    }
     if (tok.type === "(") {
       pos++;
+      if (!peek() || peek().type === ")") {
+        malformed = true;
+        return failClosed("empty parentheses");
+      }
       const inner = parseOr();
-      if (peek()?.type === ")") pos++;
+      if (peek()?.type === ")") {
+        pos++;
+      } else {
+        malformed = true;
+        return failClosed("unclosed parenthesis");
+      }
       return inner;
     }
     if (tok.type === "CLAUSE") {
       pos++;
       return classifySpdxClause(tok.value);
     }
+    malformed = true;
     pos++;
-    return { status: "ok", token: "" };
+    return failClosed(tok.value);
   };
   const parseAnd = () => {
     let acc = parsePrimary();
@@ -649,7 +664,11 @@ export function evaluateSpdxTier3(expr) {
     }
     return acc;
   };
-  return parseOr();
+  const result = parseOr();
+  if (malformed || pos !== tokens.length) {
+    return failClosed(result.status === "hard-tier3" ? result.token : s);
+  }
+  return result;
 }
 
 function extractPackageLicense(pkg) {

@@ -519,6 +519,98 @@ describe("t8gnull preload egressFirewall", () => {
     });
   });
 
+  it("normalizes and blocks IPv4-mapped hex IPv6 IMDS and unspecified forms in main thread and worker_threads", async () => {
+    installEgressFirewall();
+
+    for (const deniedHexMapped of [
+      "::ffff:a9fe:a9fe",
+      "[::ffff:a9fe:a9fe]",
+      "::ffff:A9FE:A9FE",
+      "0:0:0:0:0:ffff:a9fe:a9fe",
+      "::ffff:a9fe:aa02",
+      "::ffff:a9fe:0001",
+      "::ffff:6464:64c8",
+      "[::ffff:6464:64c8]",
+      "::ffff:0:0",
+      "[::ffff:0:0]",
+      "::ffff:0000:0000",
+    ]) {
+      expect(isDeniedResolvedIp(deniedHexMapped)).toBe(true);
+      expect(
+        isAllowedEgressHost(deniedHexMapped, {
+          T8GNULL_ALLOWED_EGRESS_HOSTS: deniedHexMapped,
+        }),
+      ).toBe(false);
+    }
+    expect(isDeniedResolvedIp("::ffff:7f00:1")).toBe(false);
+    expect(isDeniedResolvedIp("::ffff:5db8:d822")).toBe(false);
+
+    const workerResult = await new Promise<Record<string, string>>((resolve, reject) => {
+      const w = new NodeWorkerThreads.Worker(
+        `
+        const { parentPort } = require("node:worker_threads");
+        const net = require("node:net");
+        const dns = require("node:dns");
+        process.env.T8GNULL_ALLOWED_EGRESS_HOSTS = "::ffff:a9fe:a9fe,::ffff:6464:64c8,::ffff:0:0,allowed.example.test";
+        (async () => {
+          const out = {};
+          const probeLookup = (host, resolvedIp) =>
+            new Promise((res) => {
+              let settled = false;
+              const done = (v) => { if (!settled) { settled = true; res(v); } };
+              try {
+                const s = net.connect({
+                  host,
+                  port: 80,
+                  lookup: (_h, _o, cb) => cb(null, resolvedIp, 6),
+                });
+                s.once("error", (e) => { s.destroy(); done(e.code || e.name); });
+                s.once("connect", () => { s.destroy(); done("ALLOWED"); });
+              } catch (e) {
+                done(e.code || e.name);
+              }
+            });
+          for (const [k, ip] of [
+            ["dnsAwsHex", "::ffff:a9fe:a9fe"],
+            ["dnsAliyunHex", "::ffff:6464:64c8"],
+            ["dnsZeroHex", "::ffff:0:0"],
+          ]) {
+            try {
+              await dns.promises.lookup(ip);
+              out[k] = "ALLOWED";
+            } catch (e) {
+              out[k] = e.code || e.name;
+            }
+          }
+          try {
+            await fetch("http://[::ffff:169.254.169.254]/latest/meta-data/");
+            out.fetchAwsMapped = "ALLOWED";
+          } catch (e) {
+            out.fetchAwsMapped = e.code || e.name;
+          }
+          out.resolvedAwsHex = await probeLookup("allowed.example.test", "::ffff:a9fe:a9fe");
+          out.resolvedAliyunHex = await probeLookup("allowed.example.test", "::ffff:6464:64c8");
+          out.resolvedZeroHex = await probeLookup("allowed.example.test", "::ffff:0:0");
+          parentPort.postMessage(out);
+        })();
+        `,
+        { eval: true },
+      );
+      w.once("message", resolve);
+      w.once("error", reject);
+    });
+
+    expect(workerResult).toEqual({
+      dnsAwsHex: "ERR_T8GNULL_EGRESS_BLOCKED",
+      dnsAliyunHex: "ERR_T8GNULL_EGRESS_BLOCKED",
+      dnsZeroHex: "ERR_T8GNULL_EGRESS_BLOCKED",
+      fetchAwsMapped: "ERR_T8GNULL_EGRESS_BLOCKED",
+      resolvedAwsHex: "ERR_T8GNULL_EGRESS_BLOCKED",
+      resolvedAliyunHex: "ERR_T8GNULL_EGRESS_BLOCKED",
+      resolvedZeroHex: "ERR_T8GNULL_EGRESS_BLOCKED",
+    });
+  });
+
   it("preserves RequestInit method and body when fetch(Request, init) scrubs headers in main thread and worker", async () => {
     installEgressFirewall();
 

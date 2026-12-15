@@ -128,14 +128,50 @@ const ALWAYS_DENIED_HOSTS = new Set([
 
 const IPV6_LINK_LOCAL_RE = /^fe[89ab][0-9a-f]:/i;
 
+function normalizeMappedIpv4(norm: string): string | null {
+  const base = norm.includes("%") ? norm.slice(0, norm.indexOf("%")) : norm;
+  const idx = base.indexOf("ffff:");
+  if (idx < 0) return null;
+  const prefix = base.slice(0, idx);
+  if (!/^[0:]+$/.test(prefix) || (prefix.startsWith(":") && !prefix.startsWith("::"))) {
+    return null;
+  }
+  if (prefix.includes("::")) {
+    if (prefix.indexOf("::") !== prefix.lastIndexOf("::") || !prefix.endsWith(":")) return null;
+    const parts = prefix.slice(0, -1).split(":").filter(Boolean);
+    if (parts.length > 4 || !parts.every((part) => /^0{1,4}$/.test(part))) return null;
+  } else {
+    const parts = prefix.split(":");
+    if (
+      parts.length !== 6 ||
+      parts[5] !== "" ||
+      !parts.slice(0, 5).every((part) => /^0{1,4}$/.test(part))
+    ) {
+      return null;
+    }
+  }
+  const tail = base.slice(idx + 5);
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+  if (hexMatch) {
+    const hi = parseInt(hexMatch[1]!, 16);
+    const lo = parseInt(hexMatch[2]!, 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) {
+    return tail;
+  }
+  return null;
+}
+
 export function isDeniedResolvedIp(address: string | undefined | null): boolean {
   const norm = normalizeHostCandidate(address);
   if (!norm) return true;
-  if (ALWAYS_DENIED_HOSTS.has(norm)) return true;
+  const candidate = normalizeMappedIpv4(norm) ?? norm;
+  if (ALWAYS_DENIED_HOSTS.has(norm) || ALWAYS_DENIED_HOSTS.has(candidate)) return true;
   if (
-    norm.startsWith("169.254.") ||
+    candidate.startsWith("169.254.") ||
     norm.startsWith("::ffff:169.254.") ||
-    IPV6_LINK_LOCAL_RE.test(norm) ||
+    IPV6_LINK_LOCAL_RE.test(candidate) ||
     norm === "::ffff:0.0.0.0"
   ) {
     return true;
@@ -984,7 +1020,8 @@ const V4=/^127\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$/,V4M=/^::ffff:127\\.(\\d{
 const TRUTHY=new Set(["1","true","yes","on"]);
 const DENIED=new Set(["0.0.0.0","::","169.254.169.254","169.254.170.2","100.100.100.200","fd00:ec2::254","::ffff:169.254.169.254","::ffff:169.254.170.2","::ffff:100.100.100.200"]);
 const LL6=/^fe[89ab][0-9a-f]:/i;
-const deniedIp=(a)=>{const n=String(a||"").trim().toLowerCase().replace(/^\\[|\\]$/g,"");return !n||DENIED.has(n)||n==="::ffff:0.0.0.0"||n.startsWith("169.254.")||n.startsWith("::ffff:169.254.")||LL6.test(n);};
+const mapV4=(n)=>{const b=n.includes("%")?n.slice(0,n.indexOf("%")):n;const i=b.indexOf("ffff:");if(i<0)return null;const p=b.slice(0,i);if(!/^[0:]+$/.test(p)||(p.startsWith(":")&&!p.startsWith("::")))return null;if(p.includes("::")){if(p.indexOf("::")!==p.lastIndexOf("::")||!p.endsWith(":"))return null;const ps=p.slice(0,-1).split(":").filter(Boolean);if(ps.length>4||!ps.every((x)=>/^0{1,4}$/.test(x)))return null;}else{const ps=p.split(":");if(ps.length!==6||ps[5]!==""||!ps.slice(0,5).every((x)=>/^0{1,4}$/.test(x)))return null;}const t=b.slice(i+5);const hm=/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(t);if(hm){const hi=parseInt(hm[1],16),lo=parseInt(hm[2],16);return ((hi>>8)&255)+"."+(hi&255)+"."+((lo>>8)&255)+"."+(lo&255);}return /^\\d{1,3}(?:\\.\\d{1,3}){3}$/.test(t)?t:null;};
+const deniedIp=(a)=>{const n=String(a||"").trim().toLowerCase().replace(/^\\[|\\]$/g,"");if(!n)return true;const c=mapV4(n)||n;return DENIED.has(n)||DENIED.has(c)||n==="::ffff:0.0.0.0"||c.startsWith("169.254.")||n.startsWith("::ffff:169.254.")||LL6.test(c);};
 const okOct=(m)=>{for(let i=1;i<=3;i++){const p=m[i];if(p.length>1&&p.startsWith("0"))return false;const v=Number(p);if(!Number.isInteger(v)||v<0||v>255)return false;}return true;};
 const okLoop=(raw)=>{if(raw==null)return false;let h=String(raw).trim().toLowerCase();if(!h)return false;if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);if(h==="localhost"||h==="127.0.0.1"||h==="::1")return true;const m4=h.match(V4);if(m4&&okOct(m4))return h!=="127.0.0.0";const mm=h.match(V4M);if(mm&&okOct(mm))return !h.endsWith("127.0.0.0");return false;};
 const okHost=(raw)=>{if(okLoop(raw))return true;let h=raw==null?"":String(raw).trim().toLowerCase();if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);if(!h||deniedIp(h))return false;const st=(process.env.T8GNULL_STRICT_EGRESS||"").trim().toLowerCase();if(TRUTHY.has(st))return false;const al=process.env.T8GNULL_ALLOWED_EGRESS_HOSTS;if(!al)return false;for(const p of al.split(",")){let e=p.trim().toLowerCase();if(!e||e==="*"||e===".")continue;if(e.startsWith("*."))e=e.slice(1);if(e.includes("*")||e.includes("/")||e.includes("://"))continue;if(e.startsWith("[")&&e.endsWith("]"))e=e.slice(1,-1);if(!e||deniedIp(e))continue;if(e.startsWith(".")){const b=e.slice(1);if(h===b||h.endsWith(e))return true;}else if(h===e){return true;}}return false;};

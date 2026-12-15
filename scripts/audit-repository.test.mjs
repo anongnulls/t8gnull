@@ -205,6 +205,27 @@ NodeTest.test("SPDX Tier-3 evaluator blocks strong copyleft, source-available, a
   ]) {
     NodeAssert.equal(evaluateSpdxTier3(blocked).status, "hard-tier3", `expected hard-tier3 for ${blocked}`);
   }
+  // Malformed SPDX expressions (trailing OR/AND, unexpected EOF, empty/unbalanced parens) MUST fail closed.
+  for (const malformed of [
+    "GPL-3.0-only OR",
+    "MIT OR",
+    "(GPL-3.0-only OR )",
+    "(GPL-3.0-only OR)",
+    "GPL-3.0-only OR ()",
+    "OR MIT",
+    "MIT AND",
+    "(MIT",
+    "MIT )",
+    "()",
+    "MIT (GPL-3.0-only)",
+    "MIT OR OR Apache-2.0",
+  ]) {
+    NodeAssert.equal(
+      evaluateSpdxTier3(malformed).status,
+      "hard-tier3",
+      `expected fail-closed hard-tier3 for malformed expression: ${malformed}`,
+    );
+  }
   NodeAssert.equal(evaluateSpdxTier3("SEE LICENSE IN README.md").status, "source-only-exception");
 });
 
