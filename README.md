@@ -14,7 +14,7 @@ A coding workspace for the browser and Electron. A local Node.js server manages 
 
 Prerequisites for building locally on macOS or Linux:
 
-- Use Git, Bash, just 1.59.0, Node.js 26.15.0, pnpm 12.26.0, curl, tar with xz support and either shasum or sha256sum.
+- Use Git, Bash, just 1.59.0, Node.js 26.15.0, pnpm 12.29.0, curl, tar with xz support and either shasum or sha256sum.
 - On macOS use Xcode Command Line Tools and `sandbox-exec`, plus Rust with Cargo and a matching macOS target.
 - Linux checks need GCC, `iproute2`, `util-linux`, `strace` and permission to use user and network namespaces.
 

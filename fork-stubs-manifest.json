@@ -68,6 +68,8 @@
     "apps/server/src/usage/cliproxyApi.ts",
     "scripts/audit-repository.mjs",
     "scripts/audit-repository.test.mjs",
+    "scripts/packaging-dependencies.test.mjs",
+    "patches/temp@0.9.4.patch",
     "apps/server/src/server.ts",
     "apps/server/src/staticHttp.ts",
     "apps/server/src/http.ts",

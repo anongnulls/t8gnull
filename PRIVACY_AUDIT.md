@@ -81,5 +81,7 @@ When auditing a real Electron or browser workflow manually:
 
 ## Checking a clean checkout
 
+CI runs `pnpm audit --audit-level=low` before installing the workspace. This online check sends dependency names and versions to the configured registry. It covers both production and development packages in the lockfile. A passing result means the registry reported no matching advisories at that time.
+
 Before installing dependencies, run `node scripts/audit-privacy.ts --allow-missing-dist`.
-This mode checks the source, pinned binary hashes and a combined SHA-256 digest of the package manifests, workspace configuration, lockfile and stripping policy. It rejects partial installations and build directories. Review any changes to those inputs before updating the digest in the audit script. Run `just check` after installation to validate the dependency graph, installed licenses, rendered icons, generated assets, compiled outputs and runtime controls.
+This mode checks the source, pinned binary hashes and a combined SHA-256 digest of the package manifests, dependency patches, pnpm hook, workspace configuration, lockfile and stripping policy. It rejects partial installations and build directories. Review any changes to those inputs before updating the digest in the audit script. Run `just check` after installation to validate the dependency graph, installed licenses, rendered icons, generated assets, compiled outputs and runtime controls.

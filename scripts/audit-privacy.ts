@@ -206,14 +206,22 @@ function checkDependencies(): void {
     if (!manifests.includes(file)) throw new Error("Missing package manifest " + file);
   }
   // Before installation require the same dependency inputs checked by the full audit.
-  const inputs = [...manifests, "pnpm-lock.yaml", "pnpm-workspace.yaml", "strip-manifest.json"].sort();
+  const patches = files.filter((file) => file.startsWith("patches/") && file.endsWith(".patch"));
+  const inputs = [
+    ...manifests,
+    ...patches,
+    ".pnpmfile.cjs",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "strip-manifest.json",
+  ].sort();
   const hash = NodeCrypto.createHash("sha256");
   for (const file of inputs) {
     const bytes = NodeFS.readFileSync(NodePath.join(REPO_ROOT, file));
     hash.update(file + "\0" + NodeCrypto.createHash("sha256").update(bytes).digest("hex") + "\n");
   }
   const digest = hash.digest("hex");
-  if (digest !== "5a5f6dc4fce51c83b8c5d88d2873c40de49e3be7f97aefb18fd922342e80b9ee") {
+  if (digest !== "32bfc6cdfcd93c39c57ac992e7e7369e3d970e52ac37c62bec0e1e18f372efa9") {
     throw new Error("Dependency inputs changed. Review lockfile and manifests before updating the pin. SHA-256 " + digest);
   }
   if (sourceOnly) {

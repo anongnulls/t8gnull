@@ -1251,25 +1251,13 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
       ws.binaryType = "arraybuffer";
       const decoder = new TextDecoder();
       let outputAccum = "";
-      let controlLog = "";
       let binaryFramesSeen = 0;
       let commandSent = false;
-      const sendProbeCommand = () => {
-        if (commandSent) return;
-        commandSent = true;
-        ws.send(
-          encodeTerminalBinaryFrame({
-            type: TERMINAL_FRAME_TYPE.input,
-            payload:
-              'echo "GNULL_BIN_PTY_OK:${OPENAI_API_KEY:-STRIPPED}:${AWS_SECRET_ACCESS_KEY:-STRIPPED}"\n',
-          }),
-        );
-      };
       const timer = setTimeout(() => {
         ws.close();
         reject(
           new Error(
-            `Timed out waiting for GNULL_BIN_PTY_OK on /ws/terminal (frames=${binaryFramesSeen}, control=${JSON.stringify(controlLog.slice(-200))}, output=${JSON.stringify(outputAccum.slice(-200))})`,
+            `Timed out waiting for the terminal check (frames=${binaryFramesSeen}, sent=${commandSent})`,
           ),
         );
       }, 8_000);
@@ -1284,30 +1272,35 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
         ws.send(oversizedResize);
         // Send valid resize, then send the command once the PTY is ready.
         ws.send(encodeTerminalResizeFrame(120, 40));
-        setTimeout(sendProbeCommand, 250);
       };
       ws.onmessage = (event) => {
         if (!(event.data instanceof ArrayBuffer)) return;
         const frame = decodeTerminalBinaryFrame(new Uint8Array(event.data));
         if (!frame) return;
         binaryFramesSeen += 1;
-        if (frame.type === TERMINAL_FRAME_TYPE.control) {
-          controlLog += decoder.decode(frame.payload) + "\n";
+        if (frame.type !== TERMINAL_FRAME_TYPE.output) return;
+        outputAccum += decoder.decode(frame.payload, { stream: true });
+        if (!commandSent) {
+          // Wait for shell output. The echoed input cannot match the formatted result.
+          // Only report variable presence, never terminal contents or variable values.
+          commandSent = true;
+          ws.send(
+            encodeTerminalBinaryFrame({
+              type: TERMINAL_FRAME_TYPE.input,
+              payload:
+                'printf "GNULL_BIN_%s:%s:%s:END\\n" PTY_OK "${OPENAI_API_KEY+SET}" "${AWS_SECRET_ACCESS_KEY+SET}"\r',
+            }),
+          );
           return;
         }
-        if (frame.type === TERMINAL_FRAME_TYPE.output) {
-          outputAccum += decoder.decode(frame.payload);
-          if (outputAccum.includes("sk-egress-terminal-sentinel") || outputAccum.includes("aws-egress-terminal-sentinel")) {
-            clearTimeout(timer);
-            ws.close();
-            reject(new Error("Ambient host secret leaked into interactive /ws/terminal PTY environment."));
-            return;
-          }
-          if (outputAccum.includes("GNULL_BIN_PTY_OK:STRIPPED:STRIPPED")) {
-            clearTimeout(timer);
-            ws.close();
-            resolve();
-          }
+        const result = /GNULL_BIN_PTY_OK:(SET)?:(SET)?:END/.exec(outputAccum);
+        if (!result) return;
+        clearTimeout(timer);
+        ws.close();
+        if (result[1] || result[2]) {
+          reject(new Error("Ambient credentials reached the interactive terminal."));
+        } else {
+          resolve();
         }
       };
       ws.onerror = (err) => {
@@ -1316,7 +1309,7 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
       };
     });
     console.log(
-      "  OK: Live authenticated /ws/terminal binary PTY streamed echo output and survived malformed/oversized frames.",
+      "  OK: Authenticated binary PTY survived malformed frames and excluded ambient credentials.",
     );
 
     await new Promise((r) => setTimeout(r, IDLE_MS));
