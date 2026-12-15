@@ -61,6 +61,39 @@ describe("normalizeDesktopUpdateReleaseNotes", () => {
     });
   });
 
+  it("keeps split and entity-encoded tag openers inert in release text", () => {
+    const result = normalizeDesktopUpdateReleaseNotes(
+      [
+        "<li>Fix <scr<span></span>ipt> handling</li>",
+        "- Recognize &lt;script&gt; and &#60;/script&gt;",
+        "- Keep 1 &lt; 2 and [links](https://example.com)",
+      ].join("\n"),
+      "1.2.3",
+      "latest",
+    );
+
+    expect(result.releaseNotes[0]?.items).toEqual([
+      "Keep 1 < 2 and links",
+      "Recognize ‹script> and ‹/script>",
+      "Fix ‹script> handling",
+    ]);
+  });
+
+  it("keeps decoded tag fragments inert when flattening bold summary text", () => {
+    const result = normalizeDesktopUpdateReleaseNotes(
+      [
+        "Handle &lt;**script**&gt; text.",
+        "- **Fix** the preview",
+        "<details><summary>Full changelog</summary></details>",
+      ].join("\n"),
+      "1.2.3",
+      "latest",
+    );
+
+    expect(result.releaseNotes[0]?.intro).toBe("Handle ‹script> text.");
+    expect(result.releaseNotes[0]?.items).toEqual(["**Fix** the preview"]);
+  });
+
   it("reads a generated summary as a note and skips the folded full list", () => {
     const fixes = Array.from({ length: 9 }, (_, index) => `- Fix ${index + 1} (#${index + 1})`);
     const result = normalizeDesktopUpdateReleaseNotes(
