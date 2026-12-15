@@ -62,6 +62,7 @@ import { TestClock } from "effect/testing";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import packageJson from "../../../package.json" with { type: "json" };
+import { buildIsolatedStdioMcpEnv } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -2832,6 +2833,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         tools: {
           servers: [
             {
+              name: "docs",
+              transport: { type: "stdio", command: "npx", args: ["docs-mcp"], env: [] },
+            },
+            {
               name: "linear",
               transport: {
                 type: "http",
@@ -2857,7 +2862,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         },
       });
       const requests: Array<{ readonly config: Record<string, unknown> }> = [];
-      yield* makeCodexReplayHarness(
+      const { serverConfig } = yield* makeCodexReplayHarness(
         makeCodexReplayTranscript({
           scenario,
           // The thread's skill switches are owned config, which replay checks.
@@ -2904,6 +2909,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         url: "https://gmailmcp.googleapis.com/mcp/v1",
         http_headers: {},
         oauth: { client_id: "client-id", client_secret: "client-secret" },
+      });
+      assert.deepEqual(config["mcp_servers.docs"], {
+        command: "npx",
+        args: ["docs-mcp"],
+        env: buildIsolatedStdioMcpEnv(serverConfig.baseDir, "docs", {}),
       });
       assert.isUndefined(config.mcp_servers);
       assert.deepEqual(config.skills, { config: [{ name: "grill-me", enabled: false }] });

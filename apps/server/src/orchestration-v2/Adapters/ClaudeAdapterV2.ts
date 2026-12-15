@@ -3043,6 +3043,7 @@ export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
 // limited to annotated read-only tools in read-only sandboxes.
 
 export function claudeMcpQueryOverrides(input: {
+  readonly baseDir?: string | undefined;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly readOnlySandbox: boolean;
   readonly allowedTools?: ReadonlyArray<string>;
@@ -3064,7 +3065,7 @@ export function claudeMcpQueryOverrides(input: {
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
-      ...claudeUserMcpServers(tools.servers),
+      ...claudeUserMcpServers(tools.servers, input.baseDir),
       [CLAUDE_T3_MCP_SERVER]: {
         type: "http",
         url: session.endpoint,
@@ -3091,11 +3092,12 @@ export function claudeMcpQueryOverrides(input: {
 
 function claudeUserMcpServers(
   servers: ReadonlyArray<ResolvedMcpServer>,
+  explicitBaseDir: string | undefined,
 ): NonNullable<ClaudeQueryOptions["mcpServers"]> {
   const hostEnv = HostProcess.Environment.defaultValue();
   const hostHome = HostProcess.HomeDirectory.defaultValue();
   const platform = HostProcess.Platform.defaultValue();
-  const baseDir = resolveForkBaseDir(hostEnv, hostHome);
+  const baseDir = resolveForkBaseDir(hostEnv, hostHome, explicitBaseDir);
   return Object.fromEntries(
     servers.map((server) => [
       server.name,
@@ -6508,6 +6510,7 @@ function claudeProposedPlan(input: unknown): string | null {
 }
 
 export interface ClaudeAdapterV2Options {
+  readonly baseDir?: string;
   readonly instanceId: ProviderInstanceId;
   readonly settings: ClaudeSettings;
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
@@ -14832,6 +14835,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }),
             );
           const mcpOverrides = claudeMcpQueryOverrides({
+            baseDir: adapterOptions.baseDir,
             mcpSession,
             readOnlySandbox:
               sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
@@ -17151,6 +17155,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       instanceId,
       settings: { ...config, enabled, binaryPath },
       environment: claudeEnvironment,
+      baseDir: serverConfig.baseDir,
       attachmentsDir: serverConfig.attachmentsDir,
       fileSystem,
       path,

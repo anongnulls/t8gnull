@@ -9,6 +9,7 @@ import { trackScrollActivity } from "./lib/scrollActivity";
 import { isElectron } from "./env";
 import { startAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
+import { preloadThreadRouteView } from "./components/LazyThreadRouteView";
 import { whenLocaleReady } from "./i18n/runtime";
 import { chunkLoadState } from "./lib/chunkReloadGuard";
 
@@ -30,7 +31,10 @@ async function start() {
   if (isElectron) {
     // Preload the /_chat route chunk while Electron's root auth check waits on the local server.
     const chatRoute = router.routesById["/_chat"];
-    const { matchedRoutes } = router.getMatchedRoutes(router.state.location.pathname);
+    const { matchedRoutes, routeParams } = router.getMatchedRoutes(router.state.location.pathname);
+    if (routeParams?.draftId || (routeParams?.environmentId && routeParams.threadId)) {
+      preloadThreadRouteView();
+    }
     if (matchedRoutes.includes(chatRoute)) {
       void router.loadRouteChunk(chatRoute)?.catch(() => undefined);
     }

@@ -2,6 +2,8 @@
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeOS from "node:os";
+import { buildIsolatedStdioMcpEnv } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as NodeStream from "node:stream";
 
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
@@ -557,7 +559,9 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     assert.equal(keyFor("/repos/api"), keyFor("/repos/api"));
   });
 
-  it("adds the user's servers and skill switches next to 0-local, and reopens when they change", () => {
+  it("isolates the user's MCP servers and reopens on tool changes", ({ onTestFinished }) => {
+    const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "claude-tool-profile-"));
+    onTestFinished(() => NodeFS.rmSync(baseDir, { recursive: true, force: true }));
     const threadId = ThreadId.make("thread-claude-user-tools");
     const mcpSession: McpProviderSession.McpProviderSessionConfig = {
       ...mcpSessionFor(threadId),
@@ -598,6 +602,7 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     );
     const overrides = ClaudeAdapterV2.claudeMcpQueryOverrides({
       mcpSession,
+      baseDir,
       readOnlySandbox: false,
     });
     // A client the user registered with Google, which offers no self-registration. The SDK's
@@ -616,7 +621,7 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
           type: "stdio",
           command: "npx",
           args: ["-y", "@supabase/mcp-server-supabase"],
-          env: { SUPABASE_ACCESS_TOKEN: "token" },
+          env: buildIsolatedStdioMcpEnv(baseDir, "supabase", { SUPABASE_ACCESS_TOKEN: "token" }),
         },
         gmail,
         ...T3_MCP_SERVERS,
@@ -1422,11 +1427,13 @@ describe("ClaudeAdapterV2 user tools", () => {
           prefix: "t3-claude-user-tools-",
         });
         let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
+        const baseDir = NodePath.join(attachmentsDir, "custom-profile");
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: {},
           attachmentsDir,
+          baseDir,
           fileSystem,
           path: yield* Path.Path,
           random: yield* SecureRandom.SecureRandom,
@@ -1506,7 +1513,12 @@ describe("ClaudeAdapterV2 user tools", () => {
         );
 
         assert.deepInclude(openedOptions?.mcpServers ?? {}, {
-          docs: { type: "stdio", command: "npx", args: ["docs-mcp"], env: {} },
+          docs: {
+            type: "stdio",
+            command: "npx",
+            args: ["docs-mcp"],
+            env: buildIsolatedStdioMcpEnv(baseDir, "docs", {}),
+          },
         });
         const settings = openedOptions?.settings;
         assert.deepEqual(typeof settings === "object" ? settings.skillOverrides : undefined, {
@@ -2958,6 +2970,7 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
   ) =>
     Effect.gen(function* () {
       const runner = yield* ClaudeAdapterV2.ClaudeAgentSdkQueryRunner;
+      const configDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
       return yield* runner.open({
         threadId: ThreadId.make("thread-claude-mcp-channel"),
         providerSessionId: ProviderSessionId.make("provider-session-claude-mcp-channel"),
@@ -2968,7 +2981,11 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
             title: "Existing T3 title",
             resume: false,
             cwd: null,
-            environment: { PATH: "/usr/bin" },
+            environment: {
+              PATH: "/usr/bin",
+              HOME: NodePath.join(configDir, "home"),
+              CLAUDE_CONFIG_DIR: NodeFS.realpathSync(configDir),
+            },
             mcpServers: { "0-local": t3McpServer },
           }),
           pathToClaudeCodeExecutable: "/opt/claude/cli.js",
