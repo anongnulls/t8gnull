@@ -317,7 +317,7 @@ export function getCloneDirectoryName(repositoryOrRemoteUrl: string | null | und
   const schemeIndex = withoutQuery.indexOf("://");
   const hasHost =
     (schemeIndex >= 0 && !/^file:\/\/\//i.test(withoutQuery)) ||
-    /^[^/\\:]+@[^/\\:]+:/.test(withoutQuery);
+    /^[^/\\:][^/\\:@]*@[^/\\:]+:/.test(withoutQuery);
   const pathPart = schemeIndex >= 0 ? withoutQuery.slice(schemeIndex + "://".length) : withoutQuery;
   const segments = pathPart.split(/[/\\:]+/).filter((segment) => segment.trim().length > 0);
   if (hasHost && segments.length < 2) {

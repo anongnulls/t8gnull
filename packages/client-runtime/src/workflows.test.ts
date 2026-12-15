@@ -408,6 +408,12 @@ describe("readWorkflowQuestion", () => {
 });
 
 describe("workflowOneLine", () => {
+  it("reads the first sentence inside long or mixed code delimiters", () => {
+    const ticks = "`".repeat(30_000);
+    expect(workflowOneLine("Run " + ticks + "one. two" + ticks + ". Done.")).toBe("Run one.");
+    expect(workflowOneLine("Read ``a ` b`` and `ok`. Next.")).toBe("Read a ` b and ok.");
+  });
+
   it("reads a reply's first sentence as plain words", () => {
     expect(workflowOneLine("## Done\n\nI added `clamp` next to **sum**. Tests pass.")).toBe(
       "I added clamp next to sum.",

@@ -1299,6 +1299,97 @@ it.effect.each([
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect("prepares linked and local threads without invoking repository Git commands", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const git = yield* GitVcsDriver.GitVcsDriver;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "launch-checkout-" });
+    const output = yield* fs.makeTempDirectoryScoped({ prefix: "launch-worktrees-" });
+    const command = (...args: string[]) => git.execute({ operation: "launch-test", cwd, args });
+    yield* command("init", "-b", "main");
+    yield* command("config", "user.name", "Test");
+    yield* command("config", "user.email", "test@example.test");
+    yield* fs.writeFileString(`${cwd}/asset.txt`, "original\n");
+    yield* fs.writeFileString(`${cwd}/.gitattributes`, "asset.txt filter=asset\n");
+    yield* command("add", ".");
+    yield* command("commit", "-m", "initial");
+    const hook = `${cwd}/.git/hooks/post-checkout`;
+    yield* fs.writeFileString(hook, "#!/bin/sh\necho ran > hook-ran\n");
+    yield* fs.chmod(hook, 0o755);
+    yield* command("config", "hook.record.event", "post-checkout");
+    yield* command("config", "hook.record.command", "echo ran > configured-hook-ran");
+    yield* command("config", "core.fsmonitor", "echo ran > monitor-ran");
+    yield* command("config", "filter.asset.smudge", "sed s/original/filtered/g");
+    yield* command("config", "filter.asset.clean", "echo ran > clean-ran; cat");
+    yield* command("config", "diff.external", "echo ran > diff-ran");
+    const harness = makeHarness({
+      hasCommit: () => Effect.succeed(true),
+      createWorktree: (input, options) =>
+        git.createWorktree({ ...input, cwd, path: `${output}/${input.newRefName}` }, options),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      for (const branch of ["linked", "local"]) {
+        if (branch === "local") {
+          // A branch-specific include becomes visible only after registering the new worktree.
+          yield* command("config", "--unset", "filter.asset.smudge");
+          yield* command(
+            "config",
+            "--file",
+            ".git/local.conf",
+            "filter.asset.smudge",
+            "sed s/original/changed/g",
+          );
+          yield* command("config", "includeIf.onbranch:local.path", "local.conf");
+        }
+        const launched = yield* launches.launch({
+          ...launchInput({
+            command: `launch:${branch}`,
+            thread: `thread:${branch}`,
+            message: "Start",
+            workspace: { type: "worktree", baseRef: "main", branch },
+          }),
+          ...(branch === "linked"
+            ? {
+                createdBy: "agent" as const,
+                creationSource: "mcp" as const,
+                linkOrigin: {
+                  sessionId: "mcp-session:linked",
+                  label: "Linked laptop",
+                  access: "auto-accept-edits" as const,
+                },
+              }
+            : {}),
+        });
+        const projection = yield* preparationSettled(launched.threadId);
+        assert.equal(projection.runs[0]?.status, "starting");
+        const worktree = `${output}/${branch}`;
+        assert.equal(projection.thread.worktreePath, worktree);
+        assert.equal(yield* fs.readFileString(`${worktree}/asset.txt`), "original\n");
+        for (const file of [
+          "hook-ran",
+          "configured-hook-ran",
+          "monitor-ran",
+          "clean-ran",
+          "diff-ran",
+        ]) {
+          assert.isFalse(yield* fs.exists(`${worktree}/${file}`), file);
+          assert.isFalse(yield* fs.exists(`${cwd}/${file}`), file);
+        }
+      }
+      assert.equal(harness.createWorktree.mock.calls.length, 2);
+    }).pipe(Effect.provide(harness.layer));
+  }).pipe(
+    Effect.provide(
+      GitVcsDriver.layer.pipe(
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "launch-safe-git-" })),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+    Effect.scoped,
+  ),
+);
+
 it.effect.each(["stable", "upstream/release"])(
   "launches from %s with the fetched commit and remote PR base",
   (baseRef) =>

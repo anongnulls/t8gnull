@@ -1,4 +1,5 @@
 import { BRAND } from "./brand.ts";
+import { trimEndChars } from "./String.ts";
 
 /**
  * The vendors' own install scripts for the CLIs t8gnull can set up on first run. The server runs
@@ -58,12 +59,12 @@ function resolveForkBaseDirectory(input: {
   if (explicit) {
     if (explicit === "~") return input.home;
     if (explicit.startsWith("~/") || (windows && explicit.startsWith("~\\"))) {
-      const trimmedHome = input.home.replace(/[\\/]+$/u, "");
+      const trimmedHome = trimEndChars(input.home, "/\\");
       return `${trimmedHome}${sep}${explicit.slice(2)}`;
     }
-    return explicit.replace(/[\\/]+$/u, "");
+    return trimEndChars(explicit, "/\\");
   }
-  const trimmedHome = input.home.replace(/[\\/]+$/u, "");
+  const trimmedHome = trimEndChars(input.home, "/\\");
   return `${trimmedHome}${sep}${BRAND.dataDirName}`;
 }
 

@@ -54,6 +54,13 @@ import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import { branchNameFromHeadRef } from "./gitRefs.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import {
+  PreparingThread,
+  checkoutConfig,
+  checkoutKeyPattern,
+  checkoutOverrides,
+  checkoutSnapshot,
+} from "./threadCheckout.ts";
 import { isLocalGitRemote, withLocalGit } from "./localGit.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
@@ -1517,6 +1524,68 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
   });
 
+  // Re-read the effective keys in the actual worktree immediately before each Git operation.
+  // An includeIf may depend on the branch or the worktree directory; never cache this list.
+  const threadGitArgs = Effect.fnUntraced(function* (
+    input: GitVcsDriver.ExecuteGitInput,
+    env: NodeJS.ProcessEnv,
+  ) {
+    const probe = (args: string[]) =>
+      executeRaw({
+        operation: "GitVcsDriver.checkoutConfig",
+        cwd: input.cwd,
+        args: [...checkoutConfig, ...args],
+        env: { GIT_CONFIG: undefined, GIT_NO_LAZY_FETCH: "1" },
+        allowNonZeroExit: true,
+      }).pipe(
+        Effect.provideService(PreparingThread, false),
+        Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
+      );
+    const unsafe = (cause?: unknown) =>
+      new GitCommandError({
+        ...gitCommandContext(input),
+        detail: "Could not safely prepare the thread with this repository's Git configuration.",
+        cause,
+      });
+    let index = 0;
+    while (input.args[index] === "-c" || input.args[index]?.startsWith("--work-tree=")) {
+      index += input.args[index] === "-c" ? 2 : 1;
+    }
+    const subcommand = input.args[index];
+    if (
+      (subcommand === "checkout" && input.args.length === index + 1) ||
+      subcommand === "read-tree" ||
+      subcommand === "update-index"
+    ) {
+      const snapshot = yield* checkoutSnapshot(fileSystem, path, input, probe).pipe(
+        Effect.mapError(unsafe),
+      );
+      if (!snapshot) return yield* unsafe();
+      Object.assign(env, snapshot.env);
+      return [...checkoutConfig, ...snapshot.settings, ...input.args];
+    }
+    const listed = yield* probe([
+      "config",
+      "--null",
+      "--show-scope",
+      "--name-only",
+      "--get-regexp",
+      checkoutKeyPattern,
+    ]);
+    const fetching = subcommand === "fetch" || subcommand === "ls-remote";
+    const overrides =
+      !listed.stdoutTruncated &&
+      (listed.exitCode === 0 || (listed.exitCode === 1 && listed.stdout === ""))
+        ? checkoutOverrides(listed.stdout, fetching)
+        : null;
+    if (!overrides) return yield* unsafe();
+    const args = [...input.args];
+    if (subcommand === "diff" || subcommand === "show" || subcommand === "log") {
+      args.splice(index + 1, 0, "--no-ext-diff", "--no-textconv");
+    }
+    return [...checkoutConfig, ...overrides, ...args];
+  });
+
   const executeRaw: GitVcsDriver.GitVcsDriver["Service"]["execute"] = Effect.fnUntraced(
     function* (input) {
       const commandInput = {
@@ -1550,15 +1619,26 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...trace2Monitor.env,
         };
         const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
-        const limits = yield* hookLimits(input);
+        const preparing = yield* PreparingThread;
+        const limits = preparing ? undefined : yield* hookLimits(input);
         // Git reads these from the environment since 2.31, well before it had configured hooks.
-        const env = { ...serverEnv };
+        const env: NodeJS.ProcessEnv = { ...serverEnv };
         for (const name of limits?.off ?? []) {
           Object.assign(env, gitConfigEnv(env, `hook.${name}.enabled`, "false", hostPlatform));
         }
         // On the command line, which every Git reads and which wins over all other configuration.
-        const spawnArgs =
-          limits === undefined
+        if (preparing) {
+          const allowed = env.GIT_ALLOW_PROTOCOL?.split(":");
+          env.GIT_ALLOW_PROTOCOL = ["file", "http", "https", "ssh", "git"]
+            .filter((name) => !allowed || allowed.includes(name))
+            .join(":");
+          env.GIT_NO_LAZY_FETCH = "1";
+          env.GIT_TERMINAL_PROMPT = "0";
+          env.GIT_EXTERNAL_DIFF = undefined;
+        }
+        const spawnArgs = preparing
+          ? yield* threadGitArgs(commandInput, env)
+          : limits === undefined
             ? commandInput.args
             : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
         const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
@@ -8512,6 +8592,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       if (progress?.onSubmodulesStarted) {
         yield* progress.onSubmodulesStarted();
       }
+      // Each nested checkout has its own config which the parent cannot authorize.
+      if (yield* PreparingThread) {
+        if (progress?.onSubmodulesFinished) {
+          yield* progress.onSubmodulesFinished({
+            ok: false,
+            detail: "Review and initialize submodules separately after thread creation.",
+          });
+        }
+        return;
+      }
       const onSubmoduleLine = progress?.onSubmoduleLine;
       const updateSubmodules = (paths: readonly string[], cwd = worktreePath) =>
         runGit(
@@ -8838,6 +8928,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const fastCheckout =
       checkoutCache !== undefined && options?.fastCheckout === true && sparsePatterns === null;
     const cacheGeneration = fastCheckout ? yield* checkoutCache.currentGeneration : 0;
+    // Register before populating files so that branch- and directory-scoped filters are visible.
+    const separateCheckout = sparsePatterns !== null || (yield* PreparingThread);
     const stockCheckout = executeGitWithStableDiagnostics(
       "GitVcsDriver.createWorktree",
       input.cwd,
@@ -8846,7 +8938,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         `checkout.workers=${checkoutWorkers}`,
         "worktree",
         "add",
-        ...(sparsePatterns === null ? [] : ["--no-checkout"]),
+        ...(separateCheckout ? ["--no-checkout"] : []),
         ...(lockReason ? ["--lock", "--reason", lockReason] : []),
         "--",
         worktreePath,
@@ -8860,42 +8952,43 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         // Hooks and filter drivers may print without bound; only progress lines are read.
         appendTruncationMarker: true,
         keepLineCallbacksAfterTruncation: true,
-        ...(sparsePatterns === null ? checkoutProgressOptions : {}),
+        ...(separateCheckout ? {} : checkoutProgressOptions),
       },
     );
-    const sparseCheckout =
-      sparsePatterns === null
-        ? Effect.void
-        : Effect.gen(function* () {
-            // The first sparse-checkout in a repository enables extensions.worktreeConfig.
+    const populateCheckout = !separateCheckout
+      ? Effect.void
+      : Effect.gen(function* () {
+          // The first sparse-checkout in a repository enables extensions.worktreeConfig.
+          if (sparsePatterns !== null)
             yield* runGit(
               "GitVcsDriver.createWorktree.sparseCheckout",
               worktreePath,
               ["sparse-checkout", "set", "--no-cone", "--stdin"],
               { stdin: sparsePatterns, writesSharedConfig: true },
             );
-            yield* executeGitWithStableDiagnostics(
-              "GitVcsDriver.createWorktree.checkout",
-              worktreePath,
-              ["-c", `checkout.workers=${checkoutWorkers}`, "checkout"],
-              {
-                fallbackErrorDetail: "git checkout failed",
-                timeoutMs: null,
-                appendTruncationMarker: true,
-                keepLineCallbacksAfterTruncation: true,
-                ...checkoutProgressOptions,
-              },
-            );
-          }).pipe(
-            // A worktree without its files is no use. removeWorktree refuses a locked worktree,
-            // so one that carries the lock reason is unlocked first.
-            Effect.onError(() =>
-              (lockReason
-                ? releaseWorktreeRegistration(input.cwd, resolveCommonDir, lockReason, true)
-                : removeWorktree({ cwd: input.cwd, path: worktreePath, force: true })
-              ).pipe(Effect.ignore),
-            ),
+          yield* executeGitWithStableDiagnostics(
+            "GitVcsDriver.createWorktree.checkout",
+            worktreePath,
+            ["-c", `checkout.workers=${checkoutWorkers}`, "checkout"],
+            {
+              fallbackErrorDetail: "git checkout failed",
+              timeoutMs: null,
+              appendTruncationMarker: true,
+              keepLineCallbacksAfterTruncation: true,
+              ...checkoutProgressOptions,
+            },
           );
+        }).pipe(
+          // A worktree without its files is no use. removeWorktree refuses a locked worktree,
+          // so one that carries the lock reason is unlocked first.
+          Effect.onError(() =>
+            (lockReason
+              ? releaseWorktreeRegistration(input.cwd, resolveCommonDir, lockReason, true)
+              : removeWorktree({ cwd: input.cwd, path: worktreePath, force: true })
+            ).pipe(Effect.ignore),
+          ),
+        );
+    const checkout = stockCheckout.pipe(Effect.andThen(populateCheckout));
     // Set inside the claim's uninterruptible region: a pending cancel still surfaces as it ends.
     let claimed = false;
     const onWorktreeClaimed = progress?.onWorktreeClaimed;
@@ -8909,10 +9002,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               checkoutWorkers,
               lockReason,
             })
-            .pipe(Effect.flatMap((cloned) => (cloned ? Effect.void : stockCheckout)))
-        : stockCheckout
+            .pipe(Effect.flatMap((cloned) => (cloned ? Effect.void : checkout)))
+        : checkout
     ).pipe(
-      Effect.andThen(sparseCheckout),
       Effect.andThen(
         fastCheckout ? checkoutCache.schedule(worktreePath, cacheGeneration) : Effect.void,
       ),

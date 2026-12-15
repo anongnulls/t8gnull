@@ -53,6 +53,7 @@ import {
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import { PreparingThread } from "../vcs/threadCheckout.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -462,6 +463,7 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const preparingThread = Effect.provideService(PreparingThread, true);
   const checkWorktreeBase: ThreadLaunchService["Service"]["checkWorktreeBase"] = Effect.fn(
     "ThreadLaunchService.checkWorktreeBase",
   )(function* (input) {
@@ -560,7 +562,7 @@ const make = Effect.gen(function* () {
         branch,
         conflictingBranch,
       });
-  });
+  }, preparingThread);
 
   const isNonGitProject: ThreadLaunchService["Service"]["isNonGitProject"] = Effect.fn(
     "ThreadLaunchService.isNonGitProject",
@@ -574,7 +576,7 @@ const make = Effect.gen(function* () {
       Effect.map((isRepository) => !isRepository),
       Effect.orElseSucceed(() => false),
     );
-  });
+  }, preparingThread);
 
   /**
    * A recorded worktree strategy can outlive the ref it names: tasks saved before
@@ -1798,6 +1800,7 @@ const make = Effect.gen(function* () {
         };
       });
     },
+    preparingThread,
     // The message commits a preparing run that only this call schedules, so a
     // caller that goes away must not stop the launch between the two.
     Effect.uninterruptible,
@@ -1827,7 +1830,7 @@ const make = Effect.gen(function* () {
         false,
       );
     }
-  });
+  }, preparingThread);
 
   const retryPreparation: ThreadLaunchService["Service"]["retryPreparation"] = Effect.fn(
     "ThreadLaunchService.retryPreparation",
@@ -1913,8 +1916,8 @@ const make = Effect.gen(function* () {
       const taskPlan = yield* taskFolders
         .plan({ projectId: input.projectId })
         .pipe(Effect.orElseSucceed(() => undefined));
-      return taskPlan === null ? { type: "root" } : strategy;
-    });
+      return taskPlan === null ? ({ type: "root" } as const) : strategy;
+    }, preparingThread);
 
   const childWorktreeRepositories: ThreadLaunchService["Service"]["childWorktreeRepositories"] =
     Effect.fn("ThreadLaunchService.childWorktreeRepositories")(function* (input) {
@@ -1929,7 +1932,7 @@ const make = Effect.gen(function* () {
         yield* taskFolders.plan({ projectId: input.projectId, repositories }),
       );
       return repositories;
-    });
+    }, preparingThread);
 
   return ThreadLaunchService.of({
     launch,

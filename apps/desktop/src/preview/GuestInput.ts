@@ -32,14 +32,21 @@ const FOCUSED_CROSS_SITE_FRAME = `(() => {
 })()`;
 
 /** Electron runs editing commands only for CDP keys; exclude clipboard commands to preserve the user's clipboard. */
-const EDITING_COMMANDS = new Set(["selectAll", "undo", "redo"]);
+const EDITING_COMMANDS = {
+  selectAll: 'doc?.execCommand("selectAll");',
+  undo: 'doc?.execCommand("undo");',
+  redo: 'doc?.execCommand("redo");',
+} as const;
 
 /** The queued key's keydown watch, read once its key events have reached the page. */
 const KEY_DOWN = "globalThis.__t3PreviewKeyDown";
 
 const editingCommands = (params: Record<string, unknown>) =>
   Array.isArray(params["commands"])
-    ? params["commands"].filter((command) => EDITING_COMMANDS.has(command))
+    ? params["commands"].filter(
+        (command): command is keyof typeof EDITING_COMMANDS =>
+          typeof command === "string" && Object.hasOwn(EDITING_COMMANDS, command),
+      )
     : undefined;
 
 const CROSS_SITE_FOCUS_MESSAGE =
@@ -400,7 +407,7 @@ const sendKeyCommand = async (
         commands.length === 0
           ? "0"
           : `(() => { if (${release}?.event?.defaultPrevented) return 0;
-              const doc = ${FOCUSED_DOCUMENT}; for (const name of ${JSON.stringify(commands)}) doc?.execCommand(name); return 0; })()`,
+              const doc = ${FOCUSED_DOCUMENT}; ${commands.map((name) => EDITING_COMMANDS[name]).join("")} return 0; })()`,
       );
       return {};
     });

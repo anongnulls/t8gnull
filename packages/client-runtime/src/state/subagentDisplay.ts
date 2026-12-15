@@ -1,3 +1,4 @@
+import { inlineLinkLabels } from "../inlineLinkLabels.ts";
 import type {
   ModelSelection,
   OrchestrationV2TurnItemStatus,
@@ -188,8 +189,7 @@ export function subagentDetailPreview(input: {
 export function subagentCardDetail(detail: string | null | undefined): string | null {
   if (!detail || /^Child task ended with status\b/i.test(detail)) return null;
   return (
-    detail
-      .replace(/!?\[([^\]]+)\]\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\)/g, "$1")
+    inlineLinkLabels(detail)
       .replace(/`/g, "")
       .replace(/^[ \t]*[-*][ \t]+/gm, "")
       .replace(/\s+/g, " ")

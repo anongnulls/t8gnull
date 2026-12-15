@@ -86,6 +86,8 @@ const EXPLICIT_TEST_FILES = [
   "apps/server/src/project/RepositoryIdentityResolver.test.ts",
   "apps/server/src/provider/ProviderStartup.test.ts",
   "apps/server/src/orchestration-v2/EventSink.test.ts",
+  "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts",
+  "apps/server/src/vcs/GitVcsDriverCore.test.ts",
   "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts",
   "apps/server/src/usage/UsageLimitSources.test.ts",
   "apps/server/src/usage/cliproxyApi.test.ts",
