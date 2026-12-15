@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
+import * as ServerConfig from "../config.ts";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -223,8 +224,11 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
           "This instance uses a custom executable. Clear its binary path to manage installation here.",
       });
     // The vendor scripts install into these folders, so their verify step must look there too.
+    const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     const env = yield* withVendorCliInstallPath(
       yield* mergeProviderInstanceEnvironment(entry?.environment),
+      undefined,
+      Option.getOrUndefined(serverConfig)?.baseDir,
     );
     if (driver === CODEX) {
       const config = yield* decodeCodexSettings(entry?.config ?? {}).pipe(
@@ -358,8 +362,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       return yield* new ProviderSetupError({
         instanceId: input.instanceId,
         operation: "remove-install",
-        detail:
-          "This CLI was installed externally. Use the vendor's uninstall steps.",
+        detail: "This CLI was installed externally. Use the vendor's uninstall steps.",
       });
     }
     const entries = yield* readEntries(input.instanceId, "remove-install");

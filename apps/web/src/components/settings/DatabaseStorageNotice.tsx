@@ -53,7 +53,7 @@ export function DatabaseStorageNotice({
   );
   const permissions = useAtomValue(reclaimPermissionsAtom(environmentIdsKey(environmentIds)));
   const [dismissed, setDismissed] = useLocalStorage(
-    "database-storage-notice-dismissed",
+    "t8gnull:database-storage-notice-dismissed",
     [],
     DismissedEnvironmentIds,
   );

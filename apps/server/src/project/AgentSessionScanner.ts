@@ -1016,9 +1016,9 @@ export const make = Effect.gen(function* () {
   const foldWorktreeCase = isWindows;
   const hostEnvironment = yield* HostProcess.Environment;
   const homeDir = yield* HostProcess.HomeDirectory;
-  // `/private/tmp` is what macOS reports for sessions started in `/tmp`.
+  const realTmpDir = yield* realPathOf("/tmp");
   const excludedProjectRoots = new Set(
-    [homeDir, NodeOS.tmpdir(), "/tmp", "/private/tmp"].map((directory) =>
+    [homeDir, NodeOS.tmpdir(), "/tmp", realTmpDir].map((directory) =>
       normalizeProjectPathForComparison(path.resolve(directory)),
     ),
   );

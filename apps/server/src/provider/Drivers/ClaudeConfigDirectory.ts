@@ -4,7 +4,10 @@ import {
   type ClaudeSettings,
   type ProviderInstanceId,
 } from "@t3tools/contracts";
-import { resolveIsolatedProviderPaths } from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  canonicalClaudeConfigDirectory,
+  resolveIsolatedProviderPaths,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { BRAND } from "@t3tools/shared/brand";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -59,10 +62,13 @@ export const withClaudeConfigDirectory = Effect.fn("withClaudeConfigDirectory")(
   base: NodeJS.ProcessEnv,
   instanceId?: ProviderInstanceId | string,
 ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
-  const explicit = config.homePath.trim();
-  if (!explicit && base.CLAUDE_CONFIG_DIR?.trim()) return base;
-  const directory = yield* resolveClaudeHomePath(config, undefined, undefined, instanceId);
-  return { ...base, CLAUDE_CONFIG_DIR: directory };
+  const instance = !config.homePath.trim() && base.CLAUDE_CONFIG_DIR?.trim();
+  const directory =
+    instance || (yield* resolveClaudeHomePath(config, undefined, undefined, instanceId));
+  return {
+    ...base,
+    CLAUDE_CONFIG_DIR: canonicalClaudeConfigDirectory(directory, yield* HostProcess.Platform),
+  };
 });
 
 /** Claude always runs under its isolated `CLAUDE_CONFIG_DIR`; native host login is disabled. */

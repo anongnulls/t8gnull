@@ -25,6 +25,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as ServerConfig from "../config.ts";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -146,6 +147,12 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
   const random = yield* SecureRandom.SecureRandom;
   const platform = yield* HostProcess.Platform;
   const home = yield* HostProcess.HomeDirectory;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const baseDir = resolveForkBaseDir(
+    yield* HostProcess.Environment,
+    home,
+    Option.getOrUndefined(serverConfig)?.baseDir,
+  );
   const serviceScope = yield* Effect.scope;
   const scriptCommand = options.scriptCommand ?? defaultScriptCommand;
   const gate = yield* Semaphore.make(1);
@@ -189,7 +196,6 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
 
   const prepareInstallerWorkspace = Effect.fn("VendorCliInstallation.prepareInstallerWorkspace")(
     function* (env: NodeJS.ProcessEnv) {
-      const baseDir = resolveForkBaseDir(env, home);
       const toolsRoot = path.join(baseDir, "tools");
       const toolsBin = vendorCliToolsBinDir({ platform, baseDir, env, home });
       const installerHome = path.join(toolsRoot, "installer-home");
@@ -252,19 +258,18 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
     const name = DISPLAY_NAMES[driver];
     const missing = () =>
       failure(driver, "verify", `The ${name} installer finished, but the CLI could not be found.`);
-    const probeEnv = yield* withVendorCliInstallPath(env);
     const executablePath = yield* resolveCommandPath(vendorCliBinary(driver), {
-      env: probeEnv,
+      env,
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );
     if (executablePath === null) return yield* missing();
-    const spawn = yield* resolveSpawnCommand(executablePath, ["--version"], { env: probeEnv });
+    const spawn = yield* resolveSpawnCommand(executablePath, ["--version"], { env });
     const output = yield* Effect.gen(function* () {
       const child = yield* spawner.spawn(
         ChildProcess.make(spawn.command, spawn.args, {
-          env: probeEnv,
+          env,
           extendEnv: false,
           shell: spawn.shell,
           stdin: "ignore",

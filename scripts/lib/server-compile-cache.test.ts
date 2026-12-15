@@ -61,6 +61,9 @@ it.each([
     const dist = NodePath.join(archive, "apps/server/dist");
     const helper = NodePath.join(archive, "apps/desktop/dist-electron/serverCompileCache.cjs");
     NodeFS.mkdirSync(dist, { recursive: true });
+    if (platform === "darwin") {
+      NodeFS.writeFileSync(NodePath.join(resources, "icon.icns"), "fixture icon");
+    }
     NodeFS.mkdirSync(NodePath.dirname(helper), { recursive: true });
     NodeFS.writeFileSync(NodePath.join(dist, "binCli-fixture.mjs"), "export const answer = 42;");
     NodeFS.writeFileSync(NodePath.join(dist, "server-fixture.mjs"), "export const answer = 43;");
@@ -99,6 +102,12 @@ it.each([
       { encoding: "utf8", env: { ...process.env, T8GNULL_SERVER_NODE_BIN: fakeNode } },
     );
     expect(result.status, result.stderr).toBe(0);
+    if (platform === "darwin") {
+      expect(NodeFS.existsSync(NodePath.join(resources, "icon.icns"))).toBe(false);
+      expect(NodeFS.readFileSync(NodePath.join(resources, "t8gnull.icns"), "utf8")).toBe(
+        "fixture icon",
+      );
+    }
     const manifest = JSON.parse(
       NodeFS.readFileSync(NodePath.join(resources, "server-compile-cache/manifest.json"), "utf8"),
     );

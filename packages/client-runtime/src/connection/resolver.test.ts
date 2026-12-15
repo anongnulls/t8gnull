@@ -185,7 +185,7 @@ describe("ConnectionResolver", () => {
       const error = yield* Effect.flip(broker.prepare(catalogEntry(target)));
 
       expect(error).toMatchObject({ reason: "unsupported" });
-      expect(error.message).toContain("Update T3 Code on Compatible environment");
+      expect(error.message).toContain("Update t8gnull on Compatible environment");
     }),
   );
 
@@ -197,7 +197,7 @@ describe("ConnectionResolver", () => {
         environmentId: ENVIRONMENT_ID,
         label: "Primary",
         httpBaseUrl: "http://127.0.0.1:3777",
-        wsBaseUrl: "ws://127.0.0.1:3777",
+        wsBaseUrl: "ws://127.0.0.1:3777?clientDevice=old&clientOwner=old",
       });
 
       expect(yield* broker.prepare(catalogEntry(target))).toEqual({

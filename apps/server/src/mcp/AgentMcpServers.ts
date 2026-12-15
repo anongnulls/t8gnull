@@ -9,10 +9,7 @@ import {
   McpServerTransport,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import {
-  resolveForkBaseDir,
-  resolveIsolatedProviderPaths,
-} from "@t3tools/provider-core/server/instanceEnvironment";
+import { resolveForkBaseDir } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as ServerConfig from "../config.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -226,8 +223,7 @@ const configFiles = Effect.gen(function* () {
   );
   // Read strictly inside `<T8GNULL_HOME>/providers/<driver>/` — never scan host dotdirs
   // (~/.claude.json, ~/.codex, ~/.cursor, ~/.kiro, ~/.gemini, ~/.fx) or ambient env vars.
-  const providerRoot = (driver: string) =>
-    resolveIsolatedProviderPaths(baseDir, driver, undefined, true).rootDir;
+  const providerRoot = (driver: string) => path.join(baseDir, "providers", driver);
   const files: ReadonlyArray<ConfigFile> = [
     {
       agent: "Claude",

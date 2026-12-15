@@ -295,7 +295,9 @@ describe("Harness isolation sentinel-leak regression suite", () => {
         );
         assert.strictEqual(
           claudeDefaultEnv.CLAUDE_CONFIG_DIR,
-          path.join(baseDir, "providers", "claude"),
+          (yield* HostProcess.Platform) === "darwin"
+            ? yield* fs.realPath(path.join(baseDir, "providers", "claude"))
+            : path.join(baseDir, "providers", "claude"),
         );
         if (HostProcess.Platform.defaultValue() === "darwin") {
           assert.isTrue(

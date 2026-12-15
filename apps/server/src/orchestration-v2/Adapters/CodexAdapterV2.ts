@@ -2243,7 +2243,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     environment:
       config.setupMode === "managed"
         ? mergedEnvironment
-        : yield* withVendorCliInstallPath(mergedEnvironment),
+        : yield* withVendorCliInstallPath(mergedEnvironment, hostEnvironment, serverConfig.baseDir),
     clientFactory,
     digest,
     fileSystem,

@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off - Build-time filesystem license generator.
 
 import * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import {
@@ -27,30 +28,51 @@ const manifest = await generateThirdPartyLicenseManifest({
 
 const nodeLicenseText = (await NodeFSP.readFile(nodeLicenseFile, "utf8")).trim();
 
-// Exclude host-specific optional prebuild subpackages so generated notices are
-// identical regardless of build host OS/architecture (the parent packages remain listed).
-const PLATFORM_SUBPACKAGE_RE =
-  /-(?:darwin|linux|win32|freebsd|android)-(?:arm64|x64|ia32|arm)(?:-(?:gnu|musl|msvc|eabihf|universal))?$/i;
-
-const EXTRA_PLATFORM_AND_RUNTIME_NOTICES: ReadonlyArray<ThirdPartyLicenseEntry> = [
+// These native variants share the parent package's version and license.
+// Include all locked targets so the checked-in notices are host independent.
+const nativeFamilies = new Map([
+  ["@ff-labs/fff-node", "@ff-labs/fff-bin-"],
+  ["ffi-rs", "@yuuang/ffi-rs-"],
+  ["@napi-rs/canvas", "@napi-rs/canvas-"],
+  ["@napi-rs/keyring", "@napi-rs/keyring-"],
+  ["@crowecawcaw/xa11y", "@crowecawcaw/xa11y-"],
+]);
+const yaml = NodeModule.createRequire(NodePath.join(REPO_ROOT, "apps/server/package.json"))("yaml");
+const lock = await NodeFSP.readFile(NodePath.join(REPO_ROOT, "pnpm-lock.yaml"), "utf8");
+const packages = Object.keys(yaml.parseAllDocuments(lock).at(-1).toJS().packages);
+const variants = new Map<string, ThirdPartyLicenseEntry>();
+for (const parent of manifest.entries) {
+  const prefix = nativeFamilies.get(parent.name);
+  if (!prefix || !parent.version) continue;
+  const suffix = `@${parent.version}`;
+  for (const id of packages) {
+    if (!id.startsWith(prefix) || !id.endsWith(suffix)) continue;
+    variants.set(id, {
+      ...parent,
+      name: id.slice(0, -suffix.length),
+      noticeText: `Native build of ${parent.name}${suffix}. See that entry for the full license text.`,
+    });
+  }
+}
+const normalizedEntries = manifest.entries.filter((entry) => {
+  const variant = variants.get(`${entry.name}@${entry.version}`);
+  if (variant && variant.license !== entry.license) {
+    throw new Error(`Native license differs from the parent package for ${entry.name}`);
+  }
+  return !variant;
+});
+const mergedEntries: ReadonlyArray<ThirdPartyLicenseEntry> = [
+  ...normalizedEntries,
+  ...variants.values(),
   {
-    kind: "custom",
+    kind: "custom" as const,
     name: "nodejs",
-    version: null,
+    version: "26.15.0",
     license: "MIT",
     bundles: ["desktop"],
-    sourceUrl: "https://github.com/nodejs/node",
+    sourceUrl: "https://github.com/nodejs/node/blob/v26.15.0/LICENSE",
     noticeText: nodeLicenseText,
   },
-];
-
-const normalizedManifestEntries = manifest.entries.filter(
-  (entry) => !PLATFORM_SUBPACKAGE_RE.test(entry.name),
-);
-const existingKeys = new Set(normalizedManifestEntries.map((entry) => entry.name));
-const mergedEntries: ReadonlyArray<ThirdPartyLicenseEntry> = [
-  ...normalizedManifestEntries,
-  ...EXTRA_PLATFORM_AND_RUNTIME_NOTICES.filter((extra) => !existingKeys.has(extra.name)),
 ].sort((a, b) => a.name.localeCompare(b.name));
 
 interface LockedRustCrate {
@@ -108,7 +130,10 @@ function formatEntry(entry: ThirdPartyLicenseEntry): string {
   if (entry.sourceUrl) {
     lines.push(`Source: ${entry.sourceUrl}`);
   }
-  lines.push("-".repeat(Math.min(72, Math.max(24, header.length))), entry.noticeText.trim());
+  const noticeText = entry.kind === "package" && !entry.name.startsWith("@betteroffice/fonts")
+    ? entry.noticeText.trim().replace(/[ \t]+$/gm, "").replace(/^ +\t/gm, "        ")
+    : entry.noticeText.trim();
+  lines.push("-".repeat(Math.min(72, Math.max(24, header.length))), noticeText);
   return lines.join("\n");
 }
 
@@ -178,7 +203,12 @@ Licensed under the MIT License. See LICENSE in the repository root.
   Upstream: pierrecomputer/pierre@b049b9e (fork commit 7c04b7f185a34ab3fd80aec53e7e6b9fb780619d)
   Local build uses vendored WAT, TypeScript, WAT tools and Unicode 17 tables.
   Generated dist/words.wasm SHA-256: 4d22e6e550ecb3676940c12d884dfce08cc4a560979822e56b501a70b2fd8c54 (0 host/WASI imports)
-  Embedded data notices: WHATWG HTML entities CC-BY-4.0, Unicode EastAsianWidth Unicode-3.0, STIX Two Math SIL OFL 1.1
+  Embedded data in words.wasm:
+  - Named character references converted from WHATWG HTML entities.json
+    (https://html.spec.whatwg.org/entities.json, CC-BY-4.0).
+  - East Asian Width ranges from Unicode, Inc. (Unicode-3.0).
+  - STIX Two Math glyph metrics and constants (SIL OFL 1.1).
+  See the data notices below for license texts and attribution.
   Verify offline with node scripts/build-pierre-words.ts --verify
 - libghostty-vt (MIT, revision 573c4a21e02311ae87844af26b6a7a179f82858e)
   Built with Zig 0.17.0 from the Ghostty source pinned in native/libghostty-vt/VERSION.

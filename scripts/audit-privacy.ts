@@ -129,7 +129,9 @@ const {
   auditOAuthClientIds,
   binaryExtension,
   validateSdkLock,
+  checkPackageNotices,
   validateNoticeCopies,
+  validateOfficeNotices,
   validatePackagedSdk,
   validateServerChunks,
 } = NodeModule.createRequire(import.meta.url)("./audit-repository.mjs");
@@ -308,6 +310,14 @@ function checkDistText(file: string, text: string, server: boolean): void {
 }
 
 function auditCompiledDist(): void {
+  const notices = textFile("THIRD_PARTY_LICENSES.txt");
+  const checkPackage = checkPackageNotices(notices);
+  const nodeLicense = textFile("scripts/licenses/NODE_LICENSE.txt");
+  if (NodeCrypto.createHash("sha256").update(nodeLicense).digest("hex") !==
+    "0c667031e71ba29d341d07617fc2a1f435736963c5f46e0c50a95d7032f16744" ||
+    !notices.includes("nodejs@26.15.0 [MIT]") || !notices.includes(nodeLicense.trim())) {
+    throw new Error("Missing or stale Node.js 26.15.0 license");
+  }
   const entries = ["apps/server/dist/bin.mjs", "apps/server/dist/client/index.html", "apps/web/dist/index.html"];
   const roots = ["apps/server/dist", "apps/web/dist"];
   roots.push("apps/desktop/dist-electron");
@@ -341,8 +351,18 @@ function auditCompiledDist(): void {
     for (const dir of ["apps/server/dist/client/assets", "apps/web/dist/assets", "apps/server/dist", "apps/web/dist", "apps/desktop/dist-electron"]) {
       validateNoticeCopies(files, dir);
     }
+    const assets = ["apps/server/dist/client/assets", "apps/web/dist/assets"];
+    if (HostProcess.Platform.defaultValue() === "darwin") {
+      const packaged = app + "/Resources/app.asar.unpacked/apps/server/dist/client/assets";
+      validateNoticeCopies(files, packaged);
+      assets.push(packaged);
+    }
+    validateOfficeNotices(assets, strip.requiredDistNotices);
     if (HostProcess.Platform.defaultValue() === "darwin") {
       validateNoticeCopies(files, app + "/Resources");
+      if (textFile(app + "/Resources/NODE_LICENSE.txt") !== nodeLicense) {
+        throw new Error("Stale Node.js license in packaged app");
+      }
       const sdkPath = "node_modules/@anthropic-ai/claude-agent-sdk";
       validatePackagedSdk(
         NodePath.join(REPO_ROOT, "apps/server", sdkPath),
@@ -375,6 +395,7 @@ function auditCompiledDist(): void {
         throw new Error("SDK platform binary found in " + file);
       }
       const bytes = NodeFS.readFileSync(NodePath.join(REPO_ROOT, file));
+      if (!ALLOW_MISSING_DIST) checkPackage(file, bytes);
       const text = bytes.toString("latin1");
       if (/^apps\/server\/dist\/[^/]+\.mjs(?:\.map)?$/.test(file)) serverChunks.push([file, text]);
       checkDistText(file, text, /\/server\/(?:dist\/)?[^/]+\.mjs(?:\.map)?$/.test(file));
@@ -404,7 +425,9 @@ function auditCompiledDist(): void {
       if (!/\.(?:[cm]?js|html?|json|css|svg|txt|map)$/i.test(file)) continue;
       const info = asar.statFile(full, file);
       if (info.files || info.unpacked) continue;
-      const text = asar.extractFile(full, file).toString("latin1");
+      const bytes = asar.extractFile(full, file);
+      if (!ALLOW_MISSING_DIST) checkPackage(file, bytes);
+      const text = bytes.toString("latin1");
       checkDistText(archive + "/" + file, text, /^apps\/server\/dist\/[^/]+\.mjs(?:\.map)?$/.test(file));
       checked++;
     }
@@ -682,11 +705,11 @@ function auditLegalAndProvenanceGates(): void {
       const pkg = JSON.parse(asar.extractFile(appAsar, "package.json").toString("utf8")) as {
         license?: unknown;
       };
-      if (typeof pkg.license !== "string" || !pkg.license.includes("LGPL-2.1-or-later")) {
+      if (typeof pkg.license !== "string" || !["LGPL-2.1-or-later", "OFL-1.1", "CC-BY-4.0"].every((license) => String(pkg.license).includes(license))) {
         findings.push({
           rule: "legal-lgpl-metadata",
           file: `release/${mac}/t8gnull.app/Contents/Resources/app.asar/package.json`,
-          detail: `Electron .app license metadata must disclose LGPL-2.1-or-later, got ${JSON.stringify(pkg.license)}`,
+          detail: `Electron .app license metadata must disclose LGPL-2.1-or-later, OFL-1.1 and CC-BY-4.0, got ${JSON.stringify(pkg.license)}`,
         });
       }
     }

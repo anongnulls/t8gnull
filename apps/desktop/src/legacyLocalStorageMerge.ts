@@ -3,12 +3,12 @@ interface MergeStorage {
   setItem(key: string, value: string): void;
 }
 
-const PROMPT_STASH_KEY = "t3code:prompt-stash:v2";
-const COMPOSER_DRAFTS_KEY = "t3code:composer-drafts:v1";
+const PROMPT_STASH_KEY = "t8gnull:prompt-stash:v2";
+const COMPOSER_DRAFTS_KEY = "t8gnull:composer-drafts:v1";
 const NOT_IMPORTED_KEYS = new Set([
   // Identifies one running install to the server; two apps must not share it.
-  "t3.backgroundActivity.clientId",
-  "t3code:snap-shot-setup-resume:v1",
+  "t8gnull:backgroundActivity.clientId",
+  "t8gnull:snap-shot-setup-resume:v1",
 ]);
 /** Matches MAX_STASH_ENTRIES in apps/web/src/promptStashStore.ts. */
 const MAX_STASH_ENTRIES = 20;
@@ -86,7 +86,7 @@ export function mergeLegacyLocalStorage(
     (left, right) => Number(isMergedKey(right)) - Number(isMergedKey(left)),
   );
   for (const key of keys) {
-    if (NOT_IMPORTED_KEYS.has(key)) continue;
+    if (!key.startsWith("t8gnull:") || NOT_IMPORTED_KEYS.has(key)) continue;
     const legacy = legacyItems[key]!;
     const current = storage.getItem(key);
     const next = current === null ? legacy : mergeValue(key, current, legacy);

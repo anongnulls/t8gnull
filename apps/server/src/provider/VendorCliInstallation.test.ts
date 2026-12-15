@@ -16,6 +16,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as ServerConfig from "../config.ts";
 import * as VendorCliInstallation from "./VendorCliInstallation.ts";
 
 const testLayer = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
@@ -29,11 +30,17 @@ const claudeCli = `#!/bin/sh\nprintf '%s\\n' '2.1.400 (Claude Code)'\n`;
 const makeHarness = Effect.fn("VendorCliInstallation.test.makeHarness")(function* (script: string) {
   const fs = yield* FileSystem.FileSystem;
   const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vendor-install-" });
+  const baseDir = `${home}/custom-profile`;
+  const toolsBin = `${baseDir}/tools/bin`;
   const scriptPath = `${home}/install.sh`;
   yield* fs.writeFileString(scriptPath, script.replaceAll("$T3_TEST_HOME", home));
   const service = yield* VendorCliInstallation.make({
     scriptCommand: () => ({ command: "/bin/sh", args: [scriptPath] }),
-  }).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+  }).pipe(
+    Effect.provideService(HostProcess.HomeDirectory, home),
+    Effect.provideService(HostProcess.Environment, { T8GNULL_HOME: `${home}/other-profile` }),
+    Effect.provide(ServerConfig.layerTest(home, baseDir)),
+  );
   // Only the tools the fixtures use, so a real CLI on this machine never answers the verify.
   const tools = `${home}/tools`;
   yield* fs.makeDirectory(tools);
@@ -41,7 +48,7 @@ const makeHarness = Effect.fn("VendorCliInstallation.test.makeHarness")(function
     const target = (yield* fs.exists(`/bin/${tool}`)) ? `/bin/${tool}` : `/usr/bin/${tool}`;
     yield* fs.symlink(target, `${tools}/${tool}`);
   }
-  const env = yield* withVendorCliInstallPath({ HOME: home, PATH: tools }).pipe(
+  const env = yield* withVendorCliInstallPath({ HOME: home, PATH: tools }, undefined, baseDir).pipe(
     Effect.provideService(HostProcess.HomeDirectory, home),
   );
   const finished = (driver: VendorCliInstallDriver, operationId: string | null) =>
@@ -50,14 +57,14 @@ const makeHarness = Effect.fn("VendorCliInstallation.test.makeHarness")(function
       Stream.runHead,
       Effect.map(Option.getOrThrow),
     );
-  return { fs, home, service, env, finished };
+  return { fs, home, toolsBin, service, env, finished };
 });
 
 // Every case runs a POSIX shell script.
 describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInstallation", () => {
   it.live("runs the vendor script and confines the CLI to <baseDir>/tools/bin", () =>
     Effect.gen(function* () {
-      const { fs, home, service, env } = yield* makeHarness(
+      const { fs, home, toolsBin, service, env } = yield* makeHarness(
         `mkdir -p "$HOME/.local/bin"\ncat > "$HOME/.local/bin/claude" <<'EOF'\n${claudeCli}EOF\nchmod +x "$HOME/.local/bin/claude"\n`,
       );
       const phases: Array<ProviderInstallState["phase"]> = [];
@@ -81,7 +88,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInsta
         driver: ProviderDriverKind.make("claudeAgent"),
         phase: "succeeded",
         source: "local",
-        executablePath: `${home}/.t8gnull/tools/bin/claude`,
+        executablePath: `${toolsBin}/claude`,
         installedVersion: "2.1.400",
       });
       // Host ~/.local/bin must remain completely untouched.
@@ -92,11 +99,13 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInsta
 
   it.live("never reruns the script while a usable CLI is on PATH", () =>
     Effect.gen(function* () {
-      const { fs, home, service, env, finished } = yield* makeHarness(
+      const { fs, home, toolsBin, service, env, finished } = yield* makeHarness(
         `touch "$T3_TEST_HOME/script-ran"\n`,
       );
-      yield* fs.makeDirectory(`${home}/.t8gnull/tools/bin`, { recursive: true });
-      yield* fs.writeFileString(`${home}/.t8gnull/tools/bin/claude`, claudeCli, { mode: 0o755 });
+      yield* fs.makeDirectory(toolsBin, { recursive: true });
+      yield* fs.writeFileString(`${toolsBin}/claude`, claudeCli, {
+        mode: 0o755,
+      });
       const started = yield* service.start({ driver: "claudeAgent", env });
       assert.strictEqual((yield* finished("claudeAgent", started.operationId)).phase, "succeeded");
       assert.isFalse(yield* fs.exists(`${home}/script-ran`));

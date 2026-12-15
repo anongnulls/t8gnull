@@ -16,7 +16,9 @@ import {
   validateFiles,
   fontNotice,
   validateFont,
+  checkPackageNotices,
   validateNoticeCopies,
+  validateOfficeNotices,
   validateSdkSources,
   validateSdkLock,
   validateServerChunks,
@@ -42,6 +44,9 @@ NodeTest.test("manifests agree on the upstream and declare complete rules", () =
     ([contract]) => { delete contract.historyMode; },
     ([, strip]) => { strip.historyMode = "upstream-ancestry"; },
     ([, strip]) => { delete strip.allowedSourceOnlyExternalDeps; },
+    ([, strip]) => { strip.allowedWeakCopyleft = strip.allowedWeakCopyleft.filter((p) => p.package !== "@pierre/words"); },
+    ([, strip]) => { strip.requiredDistNotices = strip.requiredDistNotices.filter((p) =>
+      p !== "apps/web/deps/words/dist/THIRD_PARTY_LICENSES.txt"); },
     ([, strip]) => { strip.allowedSourceOnlyExternalDeps[0].package = "@vendor/unknown"; },
     ([, strip]) => { strip.allowedSourceOnlyExternalDeps[0].noticeRef = "LICENSE"; },
     ([, strip]) => { strip.allowedSourceOnlyExternalDeps[0].strippedOptionalDeps = []; },
@@ -337,6 +342,40 @@ NodeTest.test("a generic license or a stale copy cannot satisfy a font notice", 
     file === "out/SymbolsNerdFontMono-OFL.txt" ? "obsolete" : copy(file)), /stale or empty/);
 });
 
+NodeTest.test("compressed faces require matching bytes and individual notices, even with an aggregate", (t) => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "face-notices-"));
+  t.after(() => NodeFS.rmSync(dir, { recursive: true, force: true }));
+  const original = NodePath.join(dir, "original.bin");
+  const asset = NodePath.join(dir, "Example-Bold.ttf-test.zst");
+  NodeFS.writeFileSync(original, "fixture");
+  NodeFS.copyFileSync(original, asset);
+
+  const ofl = JSON.parse(NodeFS.readFileSync(new URL("../third-party-licenses/spdx/v3.28.0/OFL-1.1.json", import.meta.url))).licenseText;
+  const notice = "Copyright Example\n" + ofl;
+  const catalog = new Map([["Example-Bold", { extension: "ttf", asset: original, notices: [notice], text: notice }]]);
+  const sidecar = dir + "/Example-Bold-OFL.txt";
+  const renderer = { name: "@pierre/words", license: metadata[1].allowedWeakCopyleft.find((p) => p.package === "@pierre/words").license };
+  const load = (file) => file.endsWith(".json") ? JSON.stringify({ entries: [renderer] }) :
+    file === "THIRD_PARTY_LICENSES.txt" ? notice : NodeFS.readFileSync(file, "utf8");
+  const validate = (required = [sidecar]) => validateOfficeNotices([dir], required, catalog, load);
+  NodeAssert.throws(() => validate(), /ENOENT/);
+  NodeFS.writeFileSync(sidecar, notice.replace("Example", "Another"));
+  NodeAssert.throws(() => validate(), /stale or empty Office notice/);
+  NodeFS.writeFileSync(sidecar, notice);
+  validate();
+  NodeAssert.throws(() => validate([]), /missing notice requirement/);
+  const originalLicense = renderer.license;
+  renderer.license = "Apache-2.0";
+  NodeAssert.throws(() => validate(), /missing renderer data licenses/);
+  renderer.license = originalLicense;
+  NodeFS.writeFileSync(asset, "substitute");
+  NodeAssert.throws(() => validate(), /differs from installed package/);
+  NodeFS.unlinkSync(asset);
+  NodeAssert.throws(() => validate(), /Missing Office font/);
+  NodeFS.writeFileSync(NodePath.join(dir, "Unknown-Regular.otf-hash.zst"), "fixture");
+  NodeAssert.throws(() => validate(), /Unexpected compressed asset/);
+});
+
 NodeTest.test("the SDK must remain external and disclosed in all public notices", () => {
   const entry = metadata[1].allowedSourceOnlyExternalDeps[0];
   const read = (file) => NodeFS.readFileSync(new URL("../" + file, import.meta.url), "utf8");
@@ -410,4 +449,13 @@ NodeTest.test("legacy license arrays, undeclared weak licenses and missing metad
   NodeAssert.equal(audit({ license: "MPL-2.0" }), 1);
   NodeAssert.equal(audit({ license: "MPL-2.0 OR Apache-2.0" }), 0);
   NodeAssert.equal(audit({ license: "MPL-2.0" }, { allowedWeakCopyleft: [{ package: "widget" }] }), 0);
+});
+
+NodeTest.test("the consolidated license file must identify every installed package and version", () => {
+  const check = checkPackageNotices("@scope/pkg@1.2.3 [MIT]\nBundles: server\n");
+  const file = "app/node_modules/host/node_modules/@scope/pkg/package.json";
+  check(file, JSON.stringify({ name: "@scope/pkg", version: "1.2.3" }));
+  NodeAssert.throws(() => check(file, JSON.stringify({ name: "@scope/pkg", version: "1.2.4" })), /missing package notice/);
+  NodeAssert.throws(() => check("app/node_modules/native/package.json", "{}"), /missing package notice/);
+  check("app/node_modules/host/examples/package.json", "{}");
 });

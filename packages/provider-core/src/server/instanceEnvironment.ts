@@ -54,6 +54,51 @@ function sanitizeProviderSlug(driver: string): string {
   return cleaned.length > 0 && cleaned !== "." && cleaned !== ".." ? cleaned : "provider";
 }
 
+// Check the lexical paths first. An alias for the profile itself is fine, but a
+// redirected provider directory must never cause us to populate or chmod another home.
+function checkClaudeStatePaths(baseDir: string, root: string): void {
+  let current = NodePath.resolve(baseDir);
+  const check = (target: string) => {
+    if (NodeFS.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error("Claude's managed profile must not contain symbolic links to other state.");
+    }
+  };
+  for (const part of NodePath.relative(current, root).split(NodePath.sep)) {
+    current = NodePath.join(current, part);
+    check(current);
+  }
+  for (const part of [
+    "home",
+    "tmp",
+    "xdg",
+    "xdg/config",
+    "xdg/data",
+    "xdg/cache",
+    "xdg/state",
+    ".credentials.json",
+    ".claude.json",
+  ]) {
+    check(NodePath.join(root, part));
+  }
+}
+
+/** Claude Code keys macOS credentials by the config directory spelling. On first
+ * launch the final directory may still be missing. Resolve its nearest existing
+ * parent while leaving relative instance overrides relative to the child's cwd. */
+export function canonicalClaudeConfigDirectory(
+  directory: string,
+  platform: NodeJS.Platform,
+): string {
+  if (platform !== "darwin" || !NodePath.isAbsolute(directory)) return directory;
+  let parent = directory;
+  while (!NodeFS.lstatSync(parent, { throwIfNoEntry: false })) {
+    const next = NodePath.dirname(parent);
+    if (next === parent) break;
+    parent = next;
+  }
+  return NodePath.join(NodeFS.realpathSync.native(parent), NodePath.relative(parent, directory));
+}
+
 /**
  * Resolves the uniform isolated directory tree for a provider instance:
  * - Default instance: `<baseDir>/providers/<driver>/`
@@ -79,6 +124,7 @@ export function resolveIsolatedProviderPaths(
           .digest("hex"),
       );
   const xdgRoot = NodePath.join(rootDir, "xdg");
+  if (slug === "claude") checkClaudeStatePaths(baseDir, rootDir);
   return {
     rootDir,
     homeDir: NodePath.join(rootDir, "home"),

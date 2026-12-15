@@ -15,10 +15,12 @@ import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 import {
+  canonicalClaudeConfigDirectory,
   ensureIsolatedMacOsKeychainSync,
   ensureIsolatedProviderPathsSync,
   resolveForkBaseDir,
   resolveIsolatedProviderPaths,
+  withVendorCliInstallPath,
 } from "@t3tools/provider-core/server/instanceEnvironment";
 import { buildBareChildEnv } from "@t3tools/shared/brand";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -287,13 +289,10 @@ const sessionCommand = Command.make("session").pipe(
   Command.withSubcommands([sessionIssueCommand, sessionListCommand, sessionRevokeCommand]),
 );
 
-class ClaudeCliLoginError extends Schema.TaggedError<ClaudeCliLoginError>()(
-  "ClaudeCliLoginError",
-  {
-    message: Schema.String,
-    cause: Schema.optionalKey(Schema.Unknown),
-  },
-) {}
+class ClaudeCliLoginError extends Schema.TaggedError<ClaudeCliLoginError>()("ClaudeCliLoginError", {
+  message: Schema.String,
+  cause: Schema.optionalKey(Schema.Unknown),
+}) {}
 
 const claudeLoginCommand = Command.make("claude-login", {
   ...authLocationFlags,
@@ -332,21 +331,24 @@ const claudeLoginCommand = Command.make("claude-login", {
           })
         ) {
           return yield* new ClaudeCliLoginError({
-            message:
-              "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+            message: "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
           });
         }
       }
-      const childEnv: NodeJS.ProcessEnv = {
-        ...buildBareChildEnv(hostEnvironment, { platform, preserveMacOsUser: true }),
-        HOME: isolatedPaths.homeDir,
-        USERPROFILE: isolatedPaths.homeDir,
-        XDG_CONFIG_HOME: isolatedPaths.xdgConfigHome,
-        XDG_DATA_HOME: isolatedPaths.xdgDataHome,
-        XDG_STATE_HOME: isolatedPaths.xdgStateHome,
-        XDG_CACHE_HOME: isolatedPaths.xdgCacheHome,
-        CLAUDE_CONFIG_DIR: isolatedPaths.rootDir,
-      };
+      const childEnv = yield* withVendorCliInstallPath(
+        {
+          ...buildBareChildEnv(hostEnvironment, { platform, baseDir, preserveMacOsUser: true }),
+          HOME: isolatedPaths.homeDir,
+          USERPROFILE: isolatedPaths.homeDir,
+          XDG_CONFIG_HOME: isolatedPaths.xdgConfigHome,
+          XDG_DATA_HOME: isolatedPaths.xdgDataHome,
+          XDG_STATE_HOME: isolatedPaths.xdgStateHome,
+          XDG_CACHE_HOME: isolatedPaths.xdgCacheHome,
+          CLAUDE_CONFIG_DIR: canonicalClaudeConfigDirectory(isolatedPaths.rootDir, platform),
+        },
+        hostEnvironment,
+        baseDir,
+      );
       if (platform === "darwin" && !childEnv.USER?.trim()) {
         const fallbackUser = childEnv.LOGNAME?.trim() || NodeOS.userInfo().username.trim();
         if (fallbackUser) childEnv.USER = fallbackUser;

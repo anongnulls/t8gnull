@@ -203,7 +203,6 @@ export const makeClaudeContinuationGroupKey = Effect.fn("makeClaudeContinuationG
     const fileSystem = yield* FileSystem.FileSystem;
     const { home, native } = yield* claudeProfileIdentity(config, environment);
     // Two instances that reach one Claude home through a symlink share sessions, so they can resume.
-    // Only the key uses the real path: the spawn keeps the literal path, which names the Keychain login.
     const canonicalHomePath = yield* fileSystem
       .realPath(home)
       .pipe(Effect.orElseSucceed(() => home));
@@ -226,9 +225,7 @@ const SAFE_POSIX_ENV_VALUE_PATTERN = /^[A-Za-z0-9_./:@%+=,-]+$/;
 const ABSOLUTE_CONFIG_DIR_PATTERN = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
 
 function quotePosixEnvValue(value: string): string {
-  return SAFE_POSIX_ENV_VALUE_PATTERN.test(value)
-    ? value
-    : `'${value.replaceAll("'", `'"'"'`)}'`;
+  return SAFE_POSIX_ENV_VALUE_PATTERN.test(value) ? value : `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
 function formatClaudeLoginCommand(
@@ -263,13 +260,8 @@ export const claudeSignedOutMessage = (input: {
       : "Claude could not authenticate. Sign in to Claude Code in this provider's settings, or run `claude auth login` on this environment's machine, then start a new thread. For API-key authentication, check this instance's configured credentials.";
   }
   const platform = input.platform ?? HostProcess.Platform.defaultValue();
-  const loginCommand = formatClaudeLoginCommand(
-    configDir,
-    platform,
-    input.isolatedHomeDir,
-  );
-  const cliLoginHint =
-    platform === "darwin" ? " run `t8gnull auth claude-login`, or" : "";
+  const loginCommand = formatClaudeLoginCommand(configDir, platform, input.isolatedHomeDir);
+  const cliLoginHint = platform === "darwin" ? " run `t8gnull auth claude-login`, or" : "";
   const fromCwd = ABSOLUTE_CONFIG_DIR_PATTERN.test(configDir)
     ? ""
     : ` from ${quotePath(input.cwd)}`;

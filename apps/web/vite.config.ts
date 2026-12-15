@@ -343,6 +343,20 @@ function wholeCjkFontsOnlyPlugin(): Plugin {
   };
 }
 
+// Router Core reads sessionStorage at module import, even without scroll restoration.
+// Scope its private key in production and in Vite's development prebundle.
+const scopeRouterStorage = {
+  name: "t8gnull:scope-router-storage",
+  transform(code: string, id: string) {
+    if (!id.replaceAll("\\", "/").includes("/@tanstack/router-core/")) return;
+    if (!code.includes("tsr-scroll-restoration-")) return;
+    return {
+      code: code.replace(/(["'])tsr-scroll-restoration-/g, "$1t8gnull:tsr-scroll-restoration-"),
+      map: null,
+    };
+  },
+};
+
 // Bundled dev never evicts emitted files from memory (vitejs/vite#23781), so hashed names keep
 // a copy of every changed chunk from every rebuild. Fixed names overwrite the previous copy.
 function bundledDevStableNamesPlugin(): Plugin {
@@ -413,6 +427,7 @@ export default defineConfig(({ command, mode }) => {
           return code.includes("@t3tools/") ? { code: code.replaceAll("@t3tools/", "@t8gnull/"), map: null } : null;
         },
       },
+      scopeRouterStorage,
       bootstrapTitlePlugin(),
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
@@ -437,6 +452,7 @@ export default defineConfig(({ command, mode }) => {
       bundledDev ? bundledDevStableNamesPlugin() : undefined,
     ],
     optimizeDeps: {
+      rolldownOptions: { plugins: [scopeRouterStorage] },
       include: [
         "@pierre/diffs",
         "@pierre/diffs/edit",

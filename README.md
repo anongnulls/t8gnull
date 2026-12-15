@@ -41,6 +41,8 @@ For full build, linking, offline and troubleshooting steps, see [docs/INSTALL.md
 
 ## First use
 
+Earlier releases shared some browser storage keys with other apps on the same origin. This release leaves those records untouched and starts with separate drafts, history, preferences and permissions. To review earlier prompt text, use the same browser profile and address, then choose Settings → Privacy & security → Local prompt recovery → Review text. Copy only your own text. Attachments and permissions are never imported.
+
 - On macOS, ⌘W closes the active panel or terminal first. When neither is open, it hides the window. Click the Dock icon to resume. To quit, hold ⌘Q for about 1.2 seconds or press it twice within half a second. Change this in Settings → General → Quit shortcut, or choose Quit from the app menu.
 - Run `node apps/server/dist/bin.mjs` to open the browser on either platform. Add `serve` for a foreground server without a browser. Keep pairing details private.
 - Open a trusted project. Configure a provider in Settings and review its executable, sign-in method and workspace access before starting a turn. Native controls such as the desktop folder picker require the app.
