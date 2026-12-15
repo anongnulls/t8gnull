@@ -9,6 +9,8 @@ import { ManagedPolicyFileError } from "@t3tools/shared/managedPolicyFile";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -24,6 +26,7 @@ vi.mock("electron", () => ({
   BrowserWindow: { fromWebContents: ownerWindow },
 }));
 
+import * as DesktopState from "../../app/DesktopState.ts";
 import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
 import * as DesktopBackendManager from "../../backend/DesktopBackendManager.ts";
 import * as DesktopBackendPool from "../../backend/DesktopBackendPool.ts";
@@ -37,11 +40,13 @@ import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import {
   getLocalEnvironmentBootstraps,
+  waitForLocalEnvironment,
   installRelayTelemetryEnabled,
   pickFolder,
   probeRemoteEditors,
   readMedia,
   syncHtmlFullscreen,
+  closeMainWindow,
   toLocalBackendPath,
 } from "./window.ts";
 
@@ -87,6 +92,42 @@ const defaultWslInstance: DesktopBackendManager.DesktopBackendInstance = {
 const bootstrapsLayer = (instances: ReadonlyArray<DesktopBackendManager.DesktopBackendInstance>) =>
   Layer.merge(DesktopBackendPool.layerTest([...instances]), NodeCrypto.layer);
 
+describe("waitForLocalEnvironment", () => {
+  const wait = (localEnvironmentEnabled: boolean) =>
+    waitForLocalEnvironment.handler(undefined).pipe(
+      Effect.provide(
+        DesktopAppSettings.layerTest({
+          ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+          localEnvironmentEnabled,
+        }),
+      ),
+    );
+
+  it.effect("allows disabled local execution without a backend", () =>
+    wait(false).pipe(Effect.provide(DesktopState.layer), Effect.asVoid),
+  );
+
+  it.effect("waits through startup failures and accepts an already attached listener", () =>
+    Effect.gen(function* () {
+      const { primaryBackendStartup } = yield* DesktopState.DesktopState;
+      const waiter = yield* Effect.forkChild(wait(true));
+      yield* Effect.yieldNow;
+      assert.isUndefined(waiter.pollUnsafe());
+      yield* SubscriptionRef.set(primaryBackendStartup, {
+        _tag: "Failing",
+        reason: "Retrying",
+        managedPolicy: false,
+        output: "",
+      });
+      yield* Effect.yieldNow;
+      assert.isUndefined(waiter.pollUnsafe());
+      yield* SubscriptionRef.set(primaryBackendStartup, { _tag: "Ready" });
+      assert.isUndefined(yield* Fiber.join(waiter));
+      assert.isUndefined(yield* wait(true));
+    }).pipe(Effect.provide(DesktopState.layer)),
+  );
+});
+
 describe("getLocalEnvironmentBootstraps", () => {
   it.effect("hands out the current window's token to a backend launched with the secret", () =>
     Effect.gen(function* () {
@@ -99,7 +140,10 @@ describe("getLocalEnvironmentBootstraps", () => {
           runningDistro: "Ubuntu",
           httpBaseUrl: "http://127.0.0.1:3774/",
           wsBaseUrl: "ws://127.0.0.1:3774/",
-          bootstrapToken: yield* currentDesktopBootstrapToken("desktop-secret", yield* Clock.currentTimeMillis),
+          bootstrapToken: yield* currentDesktopBootstrapToken(
+            "desktop-secret",
+            yield* Clock.currentTimeMillis,
+          ),
         },
       ]);
     }).pipe(
@@ -187,7 +231,7 @@ describe("pickFolder", () => {
       ),
     );
 
-  it.effect("converts a WSL folder only for the distro the target backend runs", () =>
+  it.effect("keeps UNC paths unchanged when WSL support is disabled", () =>
     Effect.gen(function* () {
       const debian = "\\\\wsl$\\Debian\\tmp\\demo";
       const spaced = "\\\\wsl$\\Debian Dev\\tmp\\demo";
@@ -195,7 +239,7 @@ describe("pickFolder", () => {
       assert.strictEqual(yield* pick("wsl:default", spaced), spaced);
       assert.strictEqual(
         yield* pick("wsl:default", "\\\\wsl.localhost\\ubuntu\\tmp\\demo"),
-        "/tmp/demo",
+        "\\\\wsl.localhost\\ubuntu\\tmp\\demo",
       );
       // An unpooled target has no known distro, so the renderer routes the folder.
       assert.strictEqual(yield* pick("wsl:Arch", debian), debian);
@@ -209,7 +253,7 @@ describe("pickFolder", () => {
       assert.strictEqual(yield* pick("wsl:Ubuntu", debian, primaryOnly), debian);
       assert.strictEqual(
         yield* pick("wsl:Ubuntu", "\\\\wsl$\\Ubuntu\\tmp\\demo", primaryOnly),
-        "/tmp/demo",
+        "\\\\wsl$\\Ubuntu\\tmp\\demo",
       );
     }),
   );
@@ -217,16 +261,16 @@ describe("pickFolder", () => {
 
 describe("toLocalBackendPath", () => {
   const { runningDistro: _, ...windowsConfig } = readyWslConfig;
-  it.effect("converts paths through wslpath only for backends running in WSL", () =>
+  it.effect("rejects WSL conversion while preserving native paths in this build", () =>
     Effect.gen(function* () {
       const convert = (backendId: string, path = "C:\\Users\\me\\project") =>
         toLocalBackendPath.handler({ backendId, path });
       assert.strictEqual(yield* convert("primary"), "C:\\Users\\me\\project");
-      assert.strictEqual(yield* convert("wsl:default"), "/drives/c/Users/me/project");
+      assert.strictEqual(yield* convert("wsl:default"), null);
       assert.strictEqual(yield* convert("wsl:missing"), null);
       assert.strictEqual(
         yield* convert("wsl:default", "\\\\wsl.localhost\\ubuntu\\home\\me\\repo"),
-        "/home/me/repo",
+        null,
       );
       assert.strictEqual(yield* convert("wsl:default", "\\\\wsl$\\Debian\\home\\me\\repo"), null);
       assert.strictEqual(
@@ -336,7 +380,7 @@ describe("installRelayTelemetryEnabled", () => {
 });
 
 describe("readMedia", () => {
-  it.effect("reads http(s) media only for the main window", () =>
+  it.effect("reads media only for the main window from an active app backend", () =>
     Effect.gen(function* () {
       const mib = new Uint8Array(1024 * 1024);
       const fetch = vi.fn(async (url: string) => {
@@ -352,29 +396,54 @@ describe("readMedia", () => {
       const main = {
         webContents: { id: 1, session: { fetch } },
       } as unknown as Electron.BrowserWindow;
-      const read = (url: string, senderId: number) =>
-        readMedia
-          .handler(url, { sender: { id: senderId } })
-          .pipe(
-            Effect.provide(
+      const read = (url: string, senderId: number, ready = true) =>
+        readMedia.handler(url, { sender: { id: senderId } }).pipe(
+          Effect.provide(
+            Layer.merge(
               Layer.mock(ElectronWindow.ElectronWindow)({ main: Effect.succeedSome(main) }),
+              DesktopBackendPool.layerTest([
+                {
+                  ...defaultWslInstance,
+                  snapshot: Effect.map(defaultWslInstance.snapshot, (state) => ({
+                    ...state,
+                    ready,
+                  })),
+                },
+              ]),
             ),
-          );
+          ),
+        );
 
-      assert.strictEqual(yield* read("https://example.com/a.png", 2), null);
-      assert.strictEqual(yield* read("file:///etc/passwd", 1), null);
+      assert.strictEqual(yield* read("http://127.0.0.1:3774/a.png", 2), null);
+      assert.strictEqual(yield* read("http://127.0.0.1:3774/a.png", 1, false), null);
+      for (const denied of [
+        "file:///etc/passwd",
+        "data:,test",
+        "blob:http://127.0.0.1:3774/test",
+        "ws://127.0.0.1:3774/a.png",
+        "http://127.0.0.1:3775/a.png",
+        "http://user@127.0.0.1:3774/a.png",
+        "https://example.com/a.png",
+        "malformed",
+      ]) {
+        assert.strictEqual(yield* read(denied, 1), null);
+      }
       assert.strictEqual(fetch.mock.calls.length, 0);
-      assert.deepEqual(yield* read("https://example.com/small.png", 1), {
+      assert.deepEqual(yield* read("http://127.0.0.1:3774/small.png", 1), {
         status: 200,
         mimeType: "",
         data: Buffer.from([1, 2]),
       });
-      assert.deepEqual(yield* read("https://example.com/missing.png", 1), {
+      assert.deepEqual(fetch.mock.calls[0], [
+        "http://127.0.0.1:3774/small.png",
+        { credentials: "include", redirect: "error" },
+      ]);
+      assert.deepEqual(yield* read("http://127.0.0.1:3774/missing.png", 1), {
         status: 404,
         mimeType: "text/plain;charset=UTF-8",
         data: new Uint8Array(),
       });
-      assert.deepEqual(yield* read("https://example.com/huge.mp4", 1), {
+      assert.deepEqual(yield* read("http://127.0.0.1:3774/huge.mp4", 1), {
         status: 413,
         mimeType: "",
         data: new Uint8Array(),
@@ -382,6 +451,29 @@ describe("readMedia", () => {
     }),
   );
 });
+
+it.effect("only the main macOS renderer can request a native window close", () =>
+  Effect.gen(function* () {
+    for (const platform of ["darwin", "win32", "linux"] as const) {
+      const close = vi.fn();
+      const window = {
+        webContents: { id: 1 },
+        isDestroyed: () => false,
+        close,
+      } as unknown as Electron.BrowserWindow;
+      const layer = Layer.merge(
+        Layer.mock(ElectronWindow.ElectronWindow)({ main: Effect.succeedSome(window) }),
+        Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+          platform,
+        } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+      );
+      yield* closeMainWindow.handler(undefined, { sender: { id: 2 } }).pipe(Effect.provide(layer));
+      assert.equal(close.mock.calls.length, 0);
+      yield* closeMainWindow.handler(undefined, { sender: { id: 1 } }).pipe(Effect.provide(layer));
+      assert.equal(close.mock.calls.length, platform === "darwin" ? 1 : 0);
+    }
+  }),
+);
 
 describe("syncHtmlFullscreen", () => {
   const fullscreenWindow = (fullscreen: boolean, { animatedExit = false } = {}) => {

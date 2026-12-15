@@ -56,7 +56,7 @@ export function parseSafeExternalUrl(rawUrl: unknown): Option.Option<string> {
 
   try {
     const url = new URL(rawUrl);
-    return SAFE_WEB_PROTOCOLS.has(url.protocol) ||
+    return (SAFE_WEB_PROTOCOLS.has(url.protocol) && !url.username && !url.password) ||
       isAppLaunchUrl(url) ||
       isRemoteEditorUrl(url) ||
       isLocalEditorFileUrl(url)

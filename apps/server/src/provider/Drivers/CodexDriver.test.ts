@@ -212,6 +212,13 @@ it.layer(layerTest)("CodexDriver", (it) => {
           const restored = yield* instance.snapshot.refresh;
           expect(acquisitions).toBe(0);
           expect(restored.models).toEqual([]);
+          expect(restored.status).toBe("error");
+          expect(restored.message).toMatch(/existing Codex CLI/);
+          expect(restored.auth.status).toBe("unknown");
+          expect(restored.auth.email).toBe("account@example.test");
+          expect(restored.setup?.canAuthenticate).toBe(false);
+          expect(Exit.isFailure(yield* instance.auth!.start("owner").pipe(Effect.exit))).toBe(true);
+          expect(acquisitions).toBe(0);
 
           const scan = yield* instance.snapshotForCwd!(serverConfig.stateDir).pipe(Effect.exit);
           expect(Exit.isFailure(scan)).toBe(true);
@@ -552,6 +559,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
         const capabilities = yield* instance.snapshot
           .resolveMaintenance()
           .pipe(Effect.provideService(HostProcess.Environment, { PATH: "" }));
+        expect(capabilities.lookupLatestVersion).toBeUndefined();
+        expect(yield* resolveLatestProviderVersion(capabilities)).toBeNull();
         const latestVersion = yield* resolveLatestProviderVersion(capabilities).pipe(
           Effect.provideServiceEffect(
             ProviderLatestVersions.ProviderLatestVersions,

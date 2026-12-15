@@ -108,12 +108,12 @@ const streamStaticFile = (file: FileSystem.File, size: bigint) =>
   );
 
 // Strict zero-egress CSP on web-mode main SPA (matches desktop mode).
-const LOOPBACK_HTTP_CSP_SOURCES = "http://127.0.0.1:* http://localhost:* http://[::1]:*";
+const LOOPBACK_HTTP_CSP_SOURCES = "http://127.0.0.1:* http://localhost:*";
 const SPA_FRAME_HEADERS = {
   "Content-Security-Policy": [
     "default-src 'self'",
     "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
-    `connect-src 'self' blob: ${LOOPBACK_HTTP_CSP_SOURCES} ws://127.0.0.1:* ws://localhost:* ws://[::1]:*`,
+    `connect-src 'self' blob: ${LOOPBACK_HTTP_CSP_SOURCES} ws://127.0.0.1:* ws://localhost:*`,
     `img-src 'self' data: blob: ${LOOPBACK_HTTP_CSP_SOURCES}`,
     `media-src 'self' data: blob: ${LOOPBACK_HTTP_CSP_SOURCES}`,
     `font-src 'self' data: ${LOOPBACK_HTTP_CSP_SOURCES}`,

@@ -307,6 +307,8 @@
     "LICENSE",
     "NOTICE",
     "THIRD_PARTY_LICENSES.txt",
+    "scripts/licenses/caniuse-lite.LICENSE",
+    "apps/web/src/terminal/ghostty/fonts/SymbolsNerdFontMono-OFL.txt",
     "scripts/copy-dist-notices.mjs",
     "scripts/licenses/LICENSE-FFMPEG",
     "scripts/licenses/FFMPEG-SOURCE.md",
@@ -349,6 +351,16 @@
     "gnull-contract.json"
   ],
   "themeOverrides": [
+    {
+      "path": "apps/web/src/components/Icons.tsx",
+      "reason": "Scope grayscale to marked multi-color icons under the default theme.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/JetBrainsIcons.tsx",
+      "reason": "Keep editor icons in their native colors on alternate themes.",
+      "scope": "web-theme"
+    },
     {
       "path": "apps/web/src/t8gnull-theme.css",
       "reason": "Limit borderless controls, readable inactive settings and the enabled task header action to :root:is(:not([data-theme-id]), [data-theme-id=\"t8gnull\"]).",

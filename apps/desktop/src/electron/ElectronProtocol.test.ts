@@ -103,25 +103,26 @@ describe("ElectronProtocol", () => {
           assert.notInclude(csp, "challenges.cloudflare.com");
           assert.include(
             csp,
-            "connect-src 'self' blob: http://127.0.0.1:* http://localhost:* http://[::1]:* ws://127.0.0.1:* ws://localhost:* ws://[::1]:*",
+            "connect-src 'self' blob: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*",
           );
           assert.include(
             csp,
-            "img-src 'self' t3code-dev: data: blob: http://127.0.0.1:* http://localhost:* http://[::1]:*",
+            "img-src 'self' t3code-dev: data: blob: http://127.0.0.1:* http://localhost:*",
           );
           assert.include(
             csp,
-            "media-src 'self' t3code-dev: data: blob: http://127.0.0.1:* http://localhost:* http://[::1]:*",
+            "media-src 'self' t3code-dev: data: blob: http://127.0.0.1:* http://localhost:*",
           );
           assert.include(
             csp,
-            "font-src 'self' t3code-dev: data: http://127.0.0.1:* http://localhost:* http://[::1]:*",
+            "font-src 'self' t3code-dev: data: http://127.0.0.1:* http://localhost:*",
           );
           assert.include(
             csp,
-            "frame-src 'self' blob: http://127.0.0.1:* http://localhost:* http://[::1]:*",
+            "frame-src 'self' blob: http://127.0.0.1:* http://localhost:*",
           );
           assert.notInclude(csp, " https:");
+          assert.notInclude(csp, "[::1]");
         }),
       );
 

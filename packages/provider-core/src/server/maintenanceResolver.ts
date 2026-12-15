@@ -29,16 +29,12 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { collectUint8StreamText } from "./collectStreamText.ts";
 import * as ProviderLatestVersions from "./ProviderLatestVersions.ts";
 
-const LATEST_VERSION_TIMEOUT_MS = 4_000;
 const PROBE_TIMEOUT_MS = 10_000;
 // npm leaves a killed packument download in its cache's tmp dir, so registry probes are
 // bounded by npm's own fetch-timeout instead of being killed.
@@ -108,10 +104,6 @@ export interface MiseProviderTool {
   /** False still claims the tool's installs, but keeps them manual-only. */
   readonly upgrade?: boolean;
 }
-
-const NpmLatestVersionResponse = Schema.Struct({
-  version: Schema.optional(Schema.String),
-});
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -1512,21 +1504,6 @@ export function createProviderVersionAdvisory(input: {
   };
 }
 
-const fetchNpmLatestVersion = Effect.fn("fetchNpmLatestVersion")(function* (packageName: string) {
-  const client = yield* HttpClient.HttpClient;
-  const request = HttpClientRequest.get(
-    `https://registry.npmjs.org/${encodeURIComponent(packageName)}/latest`,
-  ).pipe(HttpClientRequest.setHeader("accept", "application/json"));
-  // The deadline covers the body too: headers can arrive before the JSON stalls.
-  const payload = yield* client.execute(request).pipe(
-    Effect.flatMap(HttpClientResponse.filterStatusOk),
-    Effect.flatMap(HttpClientResponse.schemaBodyJson(NpmLatestVersionResponse)),
-    Effect.timeoutOption(LATEST_VERSION_TIMEOUT_MS),
-    Effect.orElseSucceed(() => Option.none()),
-  );
-  return Option.isSome(payload) ? nonEmptyString(payload.value.version) : null;
-});
-
 /**
  * The installer's own answer is cached apart from the npm registry entry. A
  * manual-only install has no command to key on, so its executable stands in.
@@ -1554,17 +1531,23 @@ export const resolveLatestProviderVersion = Effect.fn("resolveLatestProviderVers
   options?: { readonly fallbackToStale?: boolean },
 ) {
   const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
+  if (maintenanceCapabilities.cachedAdvisoryOnly) {
+    // A cached advisory can never verify the target of an update command.
+    const { packageName, update, managedUpdate } = maintenanceCapabilities;
+    return packageName && !update && !managedUpdate
+      ? yield* latestVersions.lastKnown(packageName)
+      : null;
+  }
   const installerKey = installerLatestVersionKey(maintenanceCapabilities);
-  const canFallBackToNpm =
+  const hasPackageCache =
     maintenanceCapabilities.latestVersion === undefined &&
     maintenanceCapabilities.packageName !== null;
   if (installerKey && maintenanceCapabilities.lookupLatestVersion) {
     const installable = yield* latestVersions.cached(
       installerKey,
       maintenanceCapabilities.lookupLatestVersion,
-      // When npm is a live fallback (such as bun without npm CLI on PATH), null means
-      // "fall through to npm" rather than "reuse a stale installer answer".
-      { fallbackToStale: options?.fallbackToStale === true && !canFallBackToNpm },
+      // Prefer a current package cache entry over stale installer history.
+      { fallbackToStale: options?.fallbackToStale === true && !hasPackageCache },
     );
     if (installable !== null) return installable;
   }
@@ -1576,10 +1559,11 @@ export const resolveLatestProviderVersion = Effect.fn("resolveLatestProviderVers
     return null;
   }
 
-  const npmLatest = yield* latestVersions.cached(packageName, fetchNpmLatestVersion(packageName));
-  if (npmLatest !== null) return npmLatest;
-  // When both live lookups fail, prefer installer history over stale npm history so an older
-  // npm fallback entry cannot mask a newer known installer version.
+  // Only a local cache entry may supplement the installer's answer. Never send
+  // package names to a public registry as an implicit fallback.
+  const cached = yield* latestVersions.cached(packageName, Effect.succeed(null));
+  if (cached !== null) return cached;
+  // Prefer stale installer history over stale package history.
   if (options?.fallbackToStale === true) {
     if (installerKey) {
       const staleInstallable = yield* latestVersions.lastKnown(installerKey);

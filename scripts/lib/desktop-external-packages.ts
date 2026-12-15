@@ -1,6 +1,6 @@
 /** Keep bundler externals aligned with the staged production dependency list. */
 export function isBrowserImportDisabledByBuildEnv(): boolean {
-  return process.env.T8GNULL_DISABLE_BROWSER_IMPORT === "1";
+  return process.env.T8GNULL_DISABLE_BROWSER_IMPORT !== "0";
 }
 
 function getDesktopRuntimeExternalPrefixes(): readonly string[] {

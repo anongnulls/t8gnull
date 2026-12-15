@@ -46,6 +46,10 @@ governed by their own licenses and terms, including:
 - Hyprland Wayland protocol specifications (BSD-3-Clause):
   Copyright © 2022 Vaxry; Copyright © 2025 WhySoBad.
   Vendored under native/hyprland-snap-shot/protocols/ with verbatim LICENSE.
+- Symbols Nerd Font Mono 3.4.0 is a WOFF2 conversion of the Nerd Fonts
+  monospaced symbols font. It includes Material Design Icons (Apache-2.0),
+  with U+F1522 corrected by Nerd Fonts. See SymbolsNerdFontMono-OFL.txt
+  for font copyrights, reserved names, component licenses and changes.
 - Additional third-party license texts, weak-copyleft source availability
   pointers (including MPL-2.0 dev tool lightningcss, LGPL-2.1-or-later FFmpeg,
   and SIL OFL 1.1 font notices), and provider Terms of Service boundaries are

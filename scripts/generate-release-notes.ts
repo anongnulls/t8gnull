@@ -51,9 +51,6 @@ function parseArgs(argv: readonly string[]): CliArgs {
 
 function main(): void {
   const args = parseArgs(process.argv.slice(2));
-  const baseVersion = args.tag.replace(/^v/, "").split("-")[0] || args.tag;
-  const desktopApp = `t8gnull-${baseVersion}-arm64.app`;
-
   let checksumBlock = "_No local checksums file provided._";
   if (args.checksumsPath && NodeFS.existsSync(args.checksumsPath)) {
     const raw = NodeFS.readFileSync(args.checksumsPath, "utf8").trim();
@@ -65,7 +62,7 @@ function main(): void {
   const lines = [
     `# t8gnull \`${args.tag}\``,
     "",
-    "Local-first, zero-egress desktop & server fork built strictly from source.",
+    "Build the desktop app and local server from source.",
     "",
     `> **Source-only distribution:** Clone \`https://github.com/${args.repo}\` and build locally. There are no prebuilt binary releases or external package registry mirrors.`,
     "",
@@ -78,13 +75,16 @@ function main(): void {
     "just check",
     "```",
     "",
-    `On macOS, \`just install\` packages \`${desktopApp}\` and installs \`/Applications/t8gnull.app\` with \`T8GNULL_DISABLE_BROWSER_IMPORT=1\` by default.`,
+    "On macOS, `just install` builds the app in the checkout with browser import disabled by default.",
     "",
-    "## Verify Local Signature & Checksums",
+    "## Verify the local signature",
     "",
     "```bash",
-    "codesign --verify --deep --strict /Applications/t8gnull.app",
-    "shasum -a 256 -c SHA256SUMS.txt --ignore-missing",
+    "case $(uname -m) in",
+    "  arm64) app=release/mac-arm64/t8gnull.app ;;",
+    "  x86_64) app=release/mac/t8gnull.app ;;",
+    "esac",
+    'codesign --verify --deep --strict "$app"',
     "```",
     "",
     "## SHA-256 Checksums (`SHA256SUMS.txt`)",

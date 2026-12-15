@@ -12,6 +12,7 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 
 import * as IpcChannels from "./ipc/channels.ts";
 import { mergeLegacyLocalStorage } from "./legacyLocalStorageMerge.ts";
+import { closeWindowIfUnhandled } from "./window/closeWindowShortcut.ts";
 
 const SNAP_SHOT_EVENT_TYPES = new Set([
   "requested",
@@ -46,6 +47,14 @@ try {
 const clientPlatform = process.platform;
 
 if (clientPlatform === "darwin") {
+  window.addEventListener(
+    "keydown",
+    (event) =>
+      closeWindowIfUnhandled(event, () => {
+        void ipcRenderer.invoke(IpcChannels.CLOSE_MAIN_WINDOW_CHANNEL);
+      }),
+    true,
+  );
   // Native buttons ignore Chromium zoom; reserve native points even after reload.
   const syncWindowControlInset = () => {
     document.documentElement.style.setProperty(
@@ -151,6 +160,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     );
     return Array.isArray(result) ? result.filter((tag) => typeof tag === "string") : [];
   },
+  waitForLocalEnvironment: () => ipcRenderer.invoke(IpcChannels.WAIT_FOR_LOCAL_ENVIRONMENT_CHANNEL),
   getLocalEnvironmentBootstraps: () => {
     const result = ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANNEL);
     if (!Array.isArray(result)) {

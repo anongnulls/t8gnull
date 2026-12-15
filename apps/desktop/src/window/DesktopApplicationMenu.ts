@@ -75,9 +75,12 @@ const showBuildInformation = Effect.gen(function* () {
     type: "none",
     title: m(msg("Build Information")),
     message: m(msg`Installed version ${{ version: state.currentVersion }}`),
-    detail: available && available !== state.currentVersion && available !== state.notAppliedVersion
-      ? m(msg`To try version ${{ version: available }}, run “just install” from its source directory.`)
-      : m(msg("To rebuild the app, run “just install” from the source directory.")),
+    detail:
+      available && available !== state.currentVersion && available !== state.notAppliedVersion
+        ? m(
+            msg`To try version ${{ version: available }}, run “just install” from its source directory.`,
+          )
+        : m(msg("To rebuild the app, run “just install” from the source directory.")),
     buttons: [m(msg("OK"))],
   });
 }).pipe(Effect.withSpan("desktop.menu.showBuildInformation"));
@@ -187,26 +190,32 @@ export const make = Effect.gen(function* () {
                 { type: "separator" as const },
               ]),
           {
-            label: m(msg("Close Developer Tools")),
+            label:
+              environment.platform === "darwin"
+                ? m(msg("Close Window"))
+                : m(msg("Close Developer Tools")),
             accelerator: "CmdOrCtrl+W",
-            visible: false,
-            click: () => {
-              Electron.webContents
+            visible: environment.platform === "darwin",
+            click: (_item, window) => {
+              const inspected = Electron.webContents
                 .getAllWebContents()
-                .find((contents) => !contents.isDestroyed() && contents.isDevToolsFocused())
-                ?.closeDevTools();
+                .find((contents) => !contents.isDestroyed() && contents.isDevToolsFocused());
+              if (inspected) inspected.closeDevTools();
+              // The main renderer bypasses this accelerator to handle tabs first.
+              else if (environment.platform === "darwin") window?.close();
             },
           },
-          // Cmd/Ctrl+W belongs to the renderer's tab close; it must never close the window.
-          environment.platform === "darwin"
-            ? { label: m(msg("Close Window")), click: (_item, window) => window?.close() }
-            : {
-                role: "quit",
-                label:
-                  environment.platform === "win32"
-                    ? m(msg({ context: "File menu item, quits the app" })`Exit`)
-                    : m(msg("Quit")),
-              },
+          ...(environment.platform === "darwin"
+            ? []
+            : [
+                {
+                  role: "quit" as const,
+                  label:
+                    environment.platform === "win32"
+                      ? m(msg({ context: "File menu item, quits the app" })`Exit`)
+                      : m(msg("Quit")),
+                },
+              ]),
         ],
       },
       {

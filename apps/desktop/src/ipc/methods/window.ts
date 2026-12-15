@@ -26,6 +26,8 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as DesktopState from "../../app/DesktopState.ts";
 
 import * as DesktopBackendManager from "../../backend/DesktopBackendManager.ts";
@@ -162,6 +164,24 @@ export const getWindowFullscreenState = DesktopIpc.makeSyncIpcMethod({
     const electronWindow = yield* ElectronWindow.ElectronWindow;
     const window = yield* electronWindow.currentMainOrFirst;
     return Option.isSome(window) && window.value.isFullScreen();
+  }),
+});
+
+// Readiness is a notification only. Credentials still come from the guarded bootstrap IPC.
+export const waitForLocalEnvironment = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.WAIT_FOR_LOCAL_ENVIRONMENT_CHANNEL,
+  payload: Schema.Void,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.window.waitForLocalEnvironment")(function* () {
+    const settings = yield* DesktopAppSettings.DesktopAppSettings;
+    if (!(yield* settings.get).localEnvironmentEnabled) return;
+    const { primaryBackendStartup } = yield* DesktopState.DesktopState;
+    // Includes the current value for an already-attached backend. The recovery window
+    // handles startup failures while the renderer waits through retries.
+    yield* SubscriptionRef.changes(primaryBackendStartup).pipe(
+      Stream.filter((startup) => startup._tag === "Ready"),
+      Stream.runHead,
+    );
   }),
 });
 
@@ -422,19 +442,44 @@ export const readMedia = DesktopIpc.makeIpcMethod({
   result: Schema.NullOr(DesktopMediaReadSchema),
   handler: Effect.fn("desktop.ipc.window.readMedia")(function* (url, event) {
     const window = yield* (yield* ElectronWindow.ElectronWindow).main;
+    const target = URL.parse(url);
     if (
       event === undefined ||
       Option.isNone(window) ||
       window.value.webContents.id !== event.sender.id ||
-      !isAllowedLoopbackUrl(url)
+      !target ||
+      (target.protocol !== "http:" && target.protocol !== "https:") ||
+      target.username ||
+      target.password ||
+      !isAllowedLoopbackUrl(target)
     ) {
       return null;
     }
+    // A native read bypasses CORS and carries cookies. Restrict it to a ready
+    // app backend, including its exact port, and never follow a redirect.
+    const pool = yield* DesktopBackendPool.DesktopBackendPool;
+    let allowed = false;
+    for (const instance of yield* pool.list) {
+      const config = yield* instance.currentConfig;
+      if (
+        Option.isSome(config) &&
+        config.value.httpBaseUrl.origin === target.origin &&
+        Option.isNone(config.value.preflightFailure) &&
+        (yield* instance.snapshot).ready
+      ) {
+        allowed = true;
+        break;
+      }
+    }
+    if (!allowed) return null;
     const session = window.value.webContents.session;
     return yield* Effect.tryPromise({
       try: async () => {
         // Like an <img>, send the session's cookies.
-        const response = await session.fetch(url, { credentials: "include" });
+        const response = await session.fetch(target.href, {
+          credentials: "include",
+          redirect: "error",
+        });
         const mimeType = response.headers.get("content-type") ?? "";
         if (!response.ok || !response.body) {
           await response.body?.cancel();
@@ -554,6 +599,26 @@ export const revealWindow = DesktopIpc.makeIpcMethod({
       return;
     }
     yield* electronWindow.reveal(window.value);
+  }),
+});
+
+// DOM window.close() destroys the renderer directly. Native close dispatches
+// the same cancellable event as the red window button and preserves live tabs.
+export const closeMainWindow = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.CLOSE_MAIN_WINDOW_CHANNEL,
+  payload: Schema.Undefined,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.window.closeMainWindow")(function* (_, event) {
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    if (environment.platform !== "darwin" || !event) return;
+    const main = yield* (yield* ElectronWindow.ElectronWindow).main;
+    if (
+      Option.isSome(main) &&
+      !main.value.isDestroyed() &&
+      main.value.webContents.id === event.sender.id
+    ) {
+      main.value.close();
+    }
   }),
 });
 

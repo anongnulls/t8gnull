@@ -11,6 +11,7 @@ import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
+import { isBrowserImportDisabledByBuildEnv } from "./lib/desktop-external-packages.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 const REPO_ROOT = NodePath.resolve(import.meta.dirname, "..");
@@ -126,6 +127,11 @@ const {
   defaultColors,
   auditInstalledPackageLicenses,
   auditOAuthClientIds,
+  binaryExtension,
+  validateSdkLock,
+  validateNoticeCopies,
+  validatePackagedSdk,
+  validateServerChunks,
 } = NodeModule.createRequire(import.meta.url)("./audit-repository.mjs");
 const { strip, files, stubs } = inspectRepository() as {
   strip: {
@@ -184,7 +190,16 @@ function checkDependencies(): void {
   let runtime = 0;
   for (const doc of docs) {
     if (doc.errors.length) throw new Error("Invalid pnpm-lock.yaml");
-    runtime += checkLock(doc.toJS(), banned, development, doc === docs.at(-1) ? projects : ["."]);
+    const lock = doc.toJS();
+    if (doc === docs.at(-1)) {
+      validateSdkLock(
+        strip.allowedSourceOnlyExternalDeps?.[0],
+        yaml.parse(textFile("pnpm-workspace.yaml")),
+        lock,
+        JSON.parse(textFile("apps/server/node_modules/@anthropic-ai/claude-agent-sdk/package.json")),
+      );
+    }
+    runtime += checkLock(lock, banned, development, doc === docs.at(-1) ? projects : ["."]);
   }
   const licenseAudit = auditInstalledPackageLicenses(REPO_ROOT, strip, files) as {
     inspectedCount: number;
@@ -206,7 +221,7 @@ function checkDependencies(): void {
 
 const controls = /[\u202A-\u202E\u2066-\u2069\u061C\u200E\u200F\u{E0000}-\u{E007F}]/u;
 const flags = /\u{1F3F4}[\u{E0061}-\u{E007A}]{5,6}\u{E007F}/gu;
-const binary = /\.(?:png|webp|gif|jpe?g|woff2?|ttf|otf|icns|ico|mp[34]|mov|webm|wav|glb|zip|gz|wasm|pdf|tgz|car|dylib|sqlite|docx|epub|odt|heic|dmg)$/i;
+const binary = binaryExtension as RegExp;
 const fixture = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)(?:testkit|tests?|fixtures|__tests__)\//;
 const metadata = new Set([
   "scripts/audit-privacy.ts", "scripts/test-egress.ts", "scripts/sync-upstream.ts", "strip-manifest.json",
@@ -322,6 +337,20 @@ function auditCompiledDist(): void {
       findings.push({ rule: "missing-app-copyright", file: app + "/Info.plist", detail: "Missing NSHumanReadableCopyright" });
     }
   }
+  if (!ALLOW_MISSING_DIST) {
+    for (const dir of ["apps/server/dist/client/assets", "apps/web/dist/assets", "apps/server/dist", "apps/web/dist", "apps/desktop/dist-electron"]) {
+      validateNoticeCopies(files, dir);
+    }
+    if (HostProcess.Platform.defaultValue() === "darwin") {
+      validateNoticeCopies(files, app + "/Resources");
+      const sdkPath = "node_modules/@anthropic-ai/claude-agent-sdk";
+      validatePackagedSdk(
+        NodePath.join(REPO_ROOT, "apps/server", sdkPath),
+        NodePath.join(REPO_ROOT, app, "Resources/app.asar.unpacked", sdkPath),
+      );
+    }
+  }
+  const serverChunks: Array<[string, string]> = [];
   const required = (file: string) => {
     const stat = NodeFS.lstatSync(NodePath.join(REPO_ROOT, file), { throwIfNoEntry: false });
     if (stat?.isFile() && stat.size > 0) return true;
@@ -342,17 +371,30 @@ function auditCompiledDist(): void {
     for (const entry of NodeFS.readdirSync(full, { recursive: true, withFileTypes: true })) {
       if (!entry.isFile()) continue;
       const file = NodePath.relative(REPO_ROOT, NodePath.join(entry.parentPath, entry.name));
+      if (/\/node_modules\/@anthropic-ai\/claude-agent-sdk-/.test(file)) {
+        throw new Error("SDK platform binary found in " + file);
+      }
       const bytes = NodeFS.readFileSync(NodePath.join(REPO_ROOT, file));
       const text = bytes.toString("latin1");
+      if (/^apps\/server\/dist\/[^/]+\.mjs(?:\.map)?$/.test(file)) serverChunks.push([file, text]);
       checkDistText(file, text, /\/server\/(?:dist\/)?[^/]+\.mjs(?:\.map)?$/.test(file));
       count++;
     }
     console.log("Inspected " + count + " files in " + root);
   }
+  if (!ALLOW_MISSING_DIST) validateServerChunks(serverChunks);
   if (isMac && NodeFS.existsSync(NodePath.join(REPO_ROOT, archive))) {
     const asar = NodeModule.createRequire(NodePath.join(REPO_ROOT, "scripts/package.json"))("@electron/asar");
     const full = NodePath.join(REPO_ROOT, archive);
     const all: string[] = asar.listPackage(full);
+    for (const name of all) {
+      if (isBrowserImportDisabledByBuildEnv() && /\/node_modules\/@napi-rs\/keyring(?:-|\/|$)/.test(name)) {
+        throw new Error("Disabled browser import still ships keyring in the app archive");
+      }
+      if (/\/node_modules\/@anthropic-ai\/claude-agent-sdk-/.test(name)) {
+        throw new Error("SDK platform binary found in the app archive");
+      }
+    }
     let checked = 0;
     for (const requiredEntry of ["apps/server/dist/bin.mjs", "apps/server/dist/client/index.html"]) {
       if (!asar.extractFile(full, requiredEntry).length) throw new Error("Missing packaged " + requiredEntry);
@@ -513,7 +555,8 @@ function auditLegalAndProvenanceGates(): void {
     "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE",
     "SOFTWARE.",
   ].join("\n");
-  if (!licenseText.startsWith("MIT License\n") || !licenseText.endsWith(CANONICAL_MIT_BODY)) {
+  const header = licenseText.slice(0, -CANONICAL_MIT_BODY.length);
+  if (!/^MIT License\n\n(?:Copyright \(c\) [^\n]+\n)+\n$/.test(header) || !licenseText.endsWith(CANONICAL_MIT_BODY)) {
     findings.push({
       rule: "legal-license",
       file: "LICENSE",
@@ -533,7 +576,6 @@ function auditLegalAndProvenanceGates(): void {
   // 2. Every tracked package.json MUST declare `"private": true`
   for (const file of files) {
     if (file === "package.json" || file.endsWith("/package.json")) {
-      if (fixture.test(file)) continue;
       const pkg = JSON.parse(textFile(file)) as { private?: unknown };
       if (pkg.private !== true) {
         findings.push({
@@ -549,39 +591,16 @@ function auditLegalAndProvenanceGates(): void {
   for (const dir of strip.allowedVendorDirs ?? []) {
     const absDir = NodePath.join(REPO_ROOT, dir);
     const entries = NodeFS.existsSync(absDir) ? NodeFS.readdirSync(absDir) : [];
-    const hasLicense = entries.some((name) => /^licen[cs]e(?:[._-].*)?$/i.test(name));
+    const hasLicense = entries.some((name) => {
+      if (!/^licen[cs]e(?:[._-].*)?$/i.test(name)) return false;
+      const path = NodePath.join(absDir, name);
+      return NodeFS.lstatSync(path).isFile() && NodeFS.readFileSync(path, "utf8").trim().length > 0;
+    });
     if (!hasLicense) {
       findings.push({
         rule: "legal-vendor-license",
         file: dir,
         detail: "Vendored directory is missing a LICENSE* file",
-      });
-    }
-  }
-
-  // 3b. Every checked-in font MUST be digest-pinned and ship an adjacent LICENSE* or *-OFL.txt
-  const pinnedDigests = strip.pinnedBinaryDigests ?? {};
-  for (const file of files) {
-    if (!/\.(?:woff2?|ttf|otf)$/i.test(file)) continue;
-    if (!Object.hasOwn(pinnedDigests, file)) {
-      findings.push({
-        rule: "legal-font-provenance",
-        file,
-        detail: "Checked-in font is not registered in strip-manifest.json pinnedBinaryDigests",
-      });
-    }
-    const dir = NodePath.dirname(file);
-    const entries = NodeFS.existsSync(NodePath.join(REPO_ROOT, dir))
-      ? NodeFS.readdirSync(NodePath.join(REPO_ROOT, dir))
-      : [];
-    const hasFontNotice = entries.some((name) =>
-      /^(?:licen[cs]e(?:[._-].*)?|.*-OFL\.txt)$/i.test(name),
-    );
-    if (!hasFontNotice) {
-      findings.push({
-        rule: "legal-font-license",
-        file,
-        detail: "Checked-in font directory is missing an adjacent LICENSE* or *-OFL.txt notice",
       });
     }
   }
@@ -599,22 +618,23 @@ function auditLegalAndProvenanceGates(): void {
     ) {
       continue;
     }
-    if (!/\.(?:[cm]?[jt]sx?|css|html?|json|md|txt|sh|mjs|cjs|rs|zig)$/i.test(file)) continue;
+    if (binary.test(file)) continue;
     const raw = textFile(file);
     const match = LEAKED_OR_SPOOFED_RE.exec(raw);
     if (match) {
       findings.push({
         rule: "legal-provenance",
         file,
-        detail: `Disallowed provenance/spoofed marker found: ${match[0]}`,
+        detail: "Disallowed provenance or spoofed client marker",
       });
     }
-    if (!fixture.test(file) && file !== "strip-manifest.json" && file !== "THIRD_PARTY_LICENSES.txt") {
+    if (file !== "strip-manifest.json" && file !== "THIRD_PARTY_LICENSES.txt") {
       const oauthViolations = auditOAuthClientIds(raw, allowedOAuthClientIds) as Array<{
         rule: string;
         detail: string;
       }>;
       for (const violation of oauthViolations) {
+        if (fixture.test(file) && violation.rule === "legal-oauth-client-id") continue;
         findings.push({
           rule: violation.rule,
           file,

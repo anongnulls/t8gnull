@@ -1,3 +1,4 @@
+import { isBrowserImportDisabledByBuildEnv } from "../../scripts/lib/desktop-external-packages.ts";
 import "vite-plus/test/config";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- tsdown needs the asset path when it reads this config.
 import * as NodePath from "node:path";
@@ -165,7 +166,7 @@ export default mergeConfig(
       },
       define: {
         __T8GNULL_DISABLE_BROWSER_IMPORT__: JSON.stringify(
-          process.env.T8GNULL_DISABLE_BROWSER_IMPORT === "1",
+          isBrowserImportDisabledByBuildEnv(),
         ),
         __T3CODE_BUILD_CHANNEL__: JSON.stringify(cliBuildChannel),
         __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify(telemetryChannel),

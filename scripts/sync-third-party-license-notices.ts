@@ -146,7 +146,8 @@ include third-party components under their own respective licenses:
   that copy node_modules are strictly for personal local use and must NOT be
   redistributed.
 - Build-time devDependencies include lightningcss (MPL-2.0;
-  https://github.com/parcel-bundler/lightningcss) and @pierre/wat-tools
+  https://github.com/parcel-bundler/lightningcss), caniuse-lite (CC-BY-4.0;
+  https://github.com/browserslist/caniuse-lite), and @pierre/wat-tools
   (Apache-2.0; vendored under apps/web/deps/words).
 - Dual-licensed dependencies: dompurify is elected under Apache-2.0 (of
   MPL-2.0 OR Apache-2.0) and jszip is elected under MIT (of MIT OR
@@ -207,7 +208,7 @@ permissive MIT / Apache-2.0 / BSD / Zlib / ISC / Unicode-3.0 licenses):
 ${rustCrates.map((crate) => `- ${crate.name}@${crate.version} (helpers: ${crate.helpers.join(", ")}) — https://crates.io/crates/${crate.name}/${crate.version}`).join("\n")}`,
 ];
 
-await NodeFSP.writeFile(outputFile, `${sections.join("\n\n")}\n`, "utf8");
+await NodeFSP.writeFile(outputFile, `${sections.join("\n\n").replace(/\r\n?/g, "\n")}\n`, "utf8");
 console.log(
   `[licenses:sync] Wrote ${NodePath.relative(REPO_ROOT, outputFile)} (${String(mergedEntries.length)} notices).`,
 );

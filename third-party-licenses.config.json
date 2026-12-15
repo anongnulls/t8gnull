@@ -148,10 +148,11 @@
       "bundles": [
         "web"
       ],
-      "license": "MIT",
+      "license": "MIT AND OFL-1.1 AND CC-BY-4.0 AND Apache-2.0 AND Unlicense",
       "name": "Symbols Nerd Font Mono",
-      "noticeFile": "apps/web/src/terminal/ghostty/fonts/LICENSE",
-      "sourceUrl": "https://github.com/ryanoasis/nerd-fonts"
+      "noticeFile": "apps/web/src/terminal/ghostty/fonts/SymbolsNerdFontMono-OFL.txt",
+      "sourceUrl": "https://github.com/ryanoasis/nerd-fonts/tree/v3.4.0/patched-fonts/NerdFontsSymbolsOnly",
+      "version": "3.4.0"
     },
     {
       "bundles": [
@@ -250,6 +251,18 @@
         "scripts/licenses/LICENSE-FFMPEG"
       ],
       "sourceUrl": "https://git.ffmpeg.org/ffmpeg.git"
+    },
+    {
+      "bundles": [
+        "web"
+      ],
+      "license": "CC-BY-4.0",
+      "name": "caniuse-lite (build-time devDependency)",
+      "version": "1.0.30001810",
+      "sourceUrl": "https://github.com/browserslist/caniuse-lite",
+      "noticeFiles": [
+        "scripts/licenses/caniuse-lite.LICENSE"
+      ]
     }
   ],
   "packageOverrides": [

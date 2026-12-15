@@ -1,6 +1,14 @@
 import { expect, it, vi } from "vite-plus/test";
 
-vi.mock("./appInit", () => ({ startAppServices: () => ({ load: async () => {} }) }));
+const { startAppServices } = vi.hoisted(() => ({
+  startAppServices: vi.fn(() => ({
+    load: async () => {},
+    routesById: {},
+    state: { location: { pathname: "/" } },
+    getMatchedRoutes: () => ({ matchedRoutes: [] }),
+  })),
+}));
+vi.mock("./appInit", () => ({ startAppServices }));
 vi.mock("./AppRoot", () => ({ AppRoot: () => null }));
 vi.mock("./i18n/runtime", () => ({ whenLocaleReady: async () => {} }));
 vi.mock("react-dom/client", () => ({ default: { createRoot: () => ({ render: () => {} }) } }));
@@ -35,3 +43,34 @@ it("reloads only once when a lazy chunk fails after every boot", async () => {
   expect(await bootThenFailLazyChunk(sessionStorage)).toHaveBeenCalledTimes(1);
   expect(await bootThenFailLazyChunk(sessionStorage)).not.toHaveBeenCalled();
 });
+
+it.each(["ready", "failed"])(
+  "gates desktop services on endpoint readiness (%s)",
+  async (outcome) => {
+    vi.resetModules();
+    startAppServices.mockClear();
+    const ready = Promise.withResolvers<void>();
+    const waitForLocalEnvironment = vi.fn(() => ready.promise);
+    const page = Object.assign(new EventTarget(), {
+      desktopBridge: { waitForLocalEnvironment },
+    });
+    vi.stubGlobal("window", page);
+    vi.stubGlobal("document", Object.assign(new EventTarget(), { getElementById: () => ({}) }));
+    try {
+      const { startup } = await import("./main");
+      expect(waitForLocalEnvironment).toHaveBeenCalledOnce();
+      expect(startAppServices).not.toHaveBeenCalled();
+      if (outcome === "failed") {
+        ready.reject(new Error("Desktop bridge unavailable"));
+        await expect(startup).rejects.toThrow("Desktop bridge unavailable");
+        expect(startAppServices).not.toHaveBeenCalled();
+      } else {
+        ready.resolve();
+        await startup;
+        expect(startAppServices).toHaveBeenCalledOnce();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);

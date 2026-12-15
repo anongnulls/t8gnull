@@ -31,6 +31,7 @@ const decodeCodexSettingsForTest = Schema.decodeEffect(CodexSettings);
 
 function makeFakeCodexAppServers() {
   const helpers: Array<{
+    readonly env: Readonly<Record<string, unknown>> | undefined;
     readonly codexHome: unknown;
     readonly crash: Effect.Effect<void>;
     readonly requests: Array<unknown>;
@@ -45,6 +46,7 @@ function makeFakeCodexAppServers() {
         Effect.asVoid,
       );
       const helper = {
+        env: command._tag === "StandardCommand" ? command.options.env : undefined,
         codexHome: command._tag === "StandardCommand" ? command.options.env?.CODEX_HOME : undefined,
         crash,
         requests: [] as Array<unknown>,
@@ -413,4 +415,29 @@ it.effect(
         assert.strictEqual(captured.env?.[key], value, `Missing offline git guard ${key}`);
       }
     }),
+);
+
+it.effect("uses an isolated Codex profile when a probe omits its instance environment", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "codex-profile-" });
+    const { helpers, spawner } = makeFakeCodexAppServers();
+    yield* withCodexAppServerClient({ binaryPath: "codex", cwd: baseDir }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(HostProcess.Environment, {
+        T8GNULL_HOME: baseDir,
+        PATH: "/usr/bin",
+        HOME: "/fixture/host",
+        CODEX_HOME: "/fixture/host/.codex",
+        OPENAI_API_KEY: "sentinel",
+        SSH_AUTH_SOCK: "/fixture/agent",
+      }),
+    );
+    const profile = path.join(baseDir, "providers", "codex");
+    assert.strictEqual(helpers[0]?.env?.HOME, path.join(profile, "home"));
+    assert.strictEqual(helpers[0]?.env?.CODEX_HOME, profile);
+    assert.isUndefined(helpers[0]?.env?.OPENAI_API_KEY);
+    assert.isUndefined(helpers[0]?.env?.SSH_AUTH_SOCK);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

@@ -1,10 +1,11 @@
+import { isBrowserImportDisabledByBuildEnv } from "../../../scripts/lib/desktop-external-packages.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
-if (process.env.T8GNULL_DISABLE_BROWSER_IMPORT === "1") {
+if (isBrowserImportDisabledByBuildEnv()) {
   process.exit(0);
 }
 

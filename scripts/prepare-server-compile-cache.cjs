@@ -74,9 +74,12 @@ function resignDarwinServerHelper(helperBin, helpersDir) {
 
 function hardenDarwinInfoPlist(appBundlePath) {
   const plistPath = NodePath.join(appBundlePath, "Contents", "Info.plist");
-  if (!NodeFS.existsSync(plistPath)) return;
   const plistBuddy = "/usr/libexec/PlistBuddy";
-  if (!NodeFS.existsSync(plistBuddy)) return;
+  // The packager always writes icon.icns, regardless of the configured source name.
+  const resources = NodePath.join(appBundlePath, "Contents", "Resources");
+  NodeFS.renameSync(NodePath.join(resources, "icon.icns"), NodePath.join(resources, "t8gnull.icns"));
+  const icon = spawnSync(plistBuddy, ["-c", "Set :CFBundleIconFile t8gnull.icns", plistPath]);
+  if (icon.status !== 0) throw new Error("Cannot set the application icon in Info.plist.");
   const keysToDelete = [
     "NSCameraUsageDescription",
     "NSBluetoothAlwaysUsageDescription",

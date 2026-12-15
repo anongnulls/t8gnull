@@ -97,7 +97,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
-import { isAmbientAuthAllowed, isAmbientAuthEnvKey } from "@t3tools/shared/brand";
+import { isAmbientAuthEnvKey } from "@t3tools/shared/brand";
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 
 export {
@@ -1870,7 +1870,7 @@ function toSessionKey(threadId: string, terminalId: string): string {
   return `${threadId}\u0000${terminalId}`;
 }
 
-function shouldExcludeTerminalEnvKey(key: string, allowAmbientAuth: boolean): boolean {
+function shouldExcludeTerminalEnvKey(key: string): boolean {
   const normalizedKey = key.toUpperCase();
   if (
     normalizedKey.startsWith("T3CODE_") ||
@@ -1882,7 +1882,13 @@ function shouldExcludeTerminalEnvKey(key: string, allowAmbientAuth: boolean): bo
   if (normalizedKey.startsWith("VITE_")) {
     return true;
   }
-  if (!allowAmbientAuth && isAmbientAuthEnvKey(key)) {
+  // Provider opt-in applies to providers only. Explicit terminal variables are merged later.
+  if (
+    isAmbientAuthEnvKey(normalizedKey) ||
+    /(?:^|_)(?:API_?KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD|SECRET|SECRET_KEY|CREDENTIALS?)(?:_FILE)?$/u.test(
+      normalizedKey,
+    )
+  ) {
     return true;
   }
   return TERMINAL_ENV_BLOCKLIST.has(normalizedKey);
@@ -1909,11 +1915,10 @@ function createTerminalSpawnEnv(
 ): NodeJS.ProcessEnv {
   const envName = (key: string) => (platform === "win32" ? key.toUpperCase() : key);
   const unset = new Set(runtimeUnsetEnv.map(envName));
-  const allowAmbientAuth = isAmbientAuthAllowed(baseEnv);
   const spawnEnv: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (shouldExcludeTerminalEnvKey(key, allowAmbientAuth)) continue;
+    if (shouldExcludeTerminalEnvKey(key)) continue;
     if (unset.has(envName(key))) continue;
     if (platform === "win32") {
       const normalizedKey = key.toUpperCase();
@@ -2481,8 +2486,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       exited = true;
       wake();
     });
+    const isRunning = () => !exited && session.process === process && session.status === "running";
     yield* Effect.gen(function* () {
-      while (!exited && session.process === process && session.status === "running") {
+      while (isRunning()) {
         const next = Deferred.makeUnsafe<void>();
         changed = next;
         if ((yield* canonicalInput(process)) !== true) return;

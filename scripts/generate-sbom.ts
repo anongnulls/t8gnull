@@ -2,6 +2,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalDate:off
 /** Zero-dependency CycloneDX 1.5 SBOM generator (production graph, purls, SPDX licenses, hashes, bundled runtimes). */
 
+import { isBrowserImportDisabledByBuildEnv } from "./lib/desktop-external-packages.ts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -40,7 +41,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
   let output: string | undefined;
   let stagedNodeModules: string | undefined;
   let appDir: string | undefined;
-  let disableBrowserImport = process.env.T8GNULL_DISABLE_BROWSER_IMPORT === "1";
+  let disableBrowserImport = isBrowserImportDisabledByBuildEnv();
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;

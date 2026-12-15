@@ -40,6 +40,7 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
@@ -217,14 +218,14 @@ const layerElectronTheme = Layer.succeed(ElectronTheme.ElectronTheme, {
   onUpdated: () => Effect.void,
 } satisfies ElectronTheme.ElectronTheme["Service"]);
 
-const layerDesktopEnvironmentFor = (platform: NodeJS.Platform) =>
+const layerDesktopEnvironmentFor = (platform: NodeJS.Platform, bundled = false) =>
   DesktopEnvironment.layer({ ...environmentInput, platform }).pipe(
     Layer.provide(
       Layer.mergeAll(
         NodeServices.layer,
         DesktopConfig.layerTest({
           T8GNULL_PORT: "3773",
-          VITE_DEV_SERVER_URL: "http://127.0.0.1:5733",
+          ...(bundled ? {} : { VITE_DEV_SERVER_URL: "http://127.0.0.1:5733" }),
         }),
       ),
     ),
@@ -251,6 +252,7 @@ function layerTest(input: {
   readonly destroyAll?: Effect.Effect<void>;
   readonly onWindowCreate?: Effect.Effect<void>;
   readonly openedExternalUrls?: unknown[];
+  readonly confirmLink?: (options: Electron.MessageBoxOptions) => number;
   readonly onCopyText?: (text: string) => Effect.Effect<void>;
   readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
   readonly previewZoomReapplies?: number[];
@@ -258,6 +260,7 @@ function layerTest(input: {
   readonly focusedWindow?: Electron.BrowserWindow;
   readonly fallbackWindow?: Electron.BrowserWindow;
   readonly platform?: NodeJS.Platform;
+  readonly bundled?: boolean;
   readonly appearanceWindows?: ReadonlyArray<{
     readonly window: Electron.BrowserWindow;
     readonly titleBarOverlay: boolean;
@@ -342,14 +345,21 @@ function layerTest(input: {
           recordMetrics: () => Effect.void,
           shutdown: Effect.void,
         }),
-        input.platform === undefined
+        input.platform === undefined && !input.bundled
           ? layerDesktopEnvironment
-          : layerDesktopEnvironmentFor(input.platform),
+          : layerDesktopEnvironmentFor(input.platform ?? environmentInput.platform, input.bundled),
         layerDesktopAppSettings,
         layerDesktopClientSettings,
         layerDesktopServerExposure,
         DesktopState.layer,
         layerElectronApp,
+        Layer.mock(ElectronDialog.ElectronDialog)({
+          showMessageBox: (options) =>
+            Effect.sync(() => ({
+              response: input.confirmLink?.(options) ?? 1,
+              checkboxChecked: false,
+            })),
+        }),
         Layer.succeed(ElectronMenu.ElectronMenu, {
           pasteAndMatchStyle: Effect.void,
           setApplicationMenu: () => Effect.void,
@@ -482,6 +492,26 @@ describe("DesktopWindow", () => {
           assert.equal(yield* Ref.get(createCount), 3);
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect("starts loading bundled assets before bind and never navigates a second time", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeBrowserWindow();
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+      yield* Effect.gen(function* () {
+        const windows = yield* DesktopWindow.DesktopWindow;
+        yield* windows.ensureMain;
+        assert.deepEqual(fake.loadURL.mock.calls, [["t8gnull://app/"]]);
+        yield* windows.dispatchMenuAction("open-settings");
+        assert.equal(fake.send.mock.calls.length, 0);
+        yield* windows.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        assert.equal(fake.loadURL.mock.calls.length, 1);
+        assert.equal(yield* Ref.get(createCount), 1);
+      }).pipe(
+        Effect.provide(layerTest({ window: fake.window, createCount, mainWindow, bundled: true })),
+      );
+    }),
   );
 
   it.effect.each(["window", "listener"] as const)(
@@ -894,6 +924,12 @@ describe("DesktopWindow", () => {
         createCount,
         mainWindow,
         openedExternalUrls,
+        confirmLink: (options) => {
+          assert.equal(options.detail, "https://accounts.microsoft.com");
+          assert.equal(options.defaultId, 1);
+          assert.equal(options.cancelId, 1);
+          return 0;
+        },
       });
 
       yield* Effect.gen(function* () {
@@ -941,6 +977,34 @@ describe("DesktopWindow", () => {
     }),
   );
 
+  it.effect("declines browser handoffs on cancel and never prompts for embedded credentials", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const openedExternalUrls: unknown[] = [];
+      const confirmLink = vi.fn(() => 1);
+      const layer = layerTest({
+        window: fakeWindow.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        openedExternalUrls,
+        confirmLink,
+      });
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        const popup = vi.mocked(fakeWindow.window.webContents.setWindowOpenHandler).mock
+          .lastCall?.[0];
+        if (!popup) return yield* Effect.die("window open handler was not registered");
+        for (const url of ["https://user@example.com", "https://example.com/"]) {
+          assert.deepEqual(popup({ url } as Electron.HandlerDetails), { action: "deny" });
+        }
+        yield* Effect.promise(() => Promise.resolve());
+        assert.equal(confirmLink.mock.calls.length, 1);
+        assert.deepEqual(openedExternalUrls, []);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("opens only web links from popups and declines external-protocol navigations", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();
@@ -950,6 +1014,7 @@ describe("DesktopWindow", () => {
         createCount: yield* Ref.make(0),
         mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
         openedExternalUrls,
+        confirmLink: () => 0,
       });
 
       yield* Effect.gen(function* () {

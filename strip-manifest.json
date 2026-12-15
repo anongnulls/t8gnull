@@ -330,6 +330,12 @@
       "license": "Apache-2.0 AND CC-BY-4.0 AND OFL-1.1",
       "scope": "runtime",
       "reason": "Vendored apps/web/deps/words compiles WHATWG HTML entities (CC-BY-4.0) and STIX Two Math metrics (OFL-1.1) into dist/words.wasm; disclosed in NOTICE and THIRD_PARTY_LICENSES.txt."
+    },
+    {
+      "package": "Symbols Nerd Font Mono",
+      "license": "MIT AND OFL-1.1 AND CC-BY-4.0 AND Apache-2.0 AND Unlicense",
+      "scope": "asset",
+      "reason": "Terminal fallback font 3.4.0. SymbolsNerdFontMono-OFL.txt records the source, conversion, glyph attributions and terms."
     }
   ],
   "allowedSourceOnlyExternalDeps": [
@@ -396,6 +402,11 @@
     "apps/web/dist/THIRD_PARTY_LICENSES.txt",
     "apps/desktop/dist-electron/LICENSE",
     "apps/desktop/dist-electron/NOTICE",
-    "apps/desktop/dist-electron/THIRD_PARTY_LICENSES.txt"
+    "apps/desktop/dist-electron/THIRD_PARTY_LICENSES.txt",
+    "apps/server/dist/SymbolsNerdFontMono-OFL.txt",
+    "apps/web/dist/SymbolsNerdFontMono-OFL.txt",
+    "apps/desktop/dist-electron/SymbolsNerdFontMono-OFL.txt",
+    "apps/server/dist/client/assets/SymbolsNerdFontMono-OFL.txt",
+    "apps/web/dist/assets/SymbolsNerdFontMono-OFL.txt"
   ]
 }

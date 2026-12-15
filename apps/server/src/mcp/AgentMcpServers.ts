@@ -210,6 +210,7 @@ interface ConfigFile {
   readonly agent: string;
   readonly driver: ProviderDriverKind;
   readonly path: string;
+  readonly legacyPath?: string;
   readonly parse: (text: string) => ReadonlyArray<FoundMcpServer>;
 }
 
@@ -227,7 +228,7 @@ const configFiles = Effect.gen(function* () {
   // (~/.claude.json, ~/.codex, ~/.cursor, ~/.kiro, ~/.gemini, ~/.fx) or ambient env vars.
   const providerRoot = (driver: string) =>
     resolveIsolatedProviderPaths(baseDir, driver, undefined, true).rootDir;
-  return [
+  const files: ReadonlyArray<ConfigFile> = [
     {
       agent: "Claude",
       driver: ProviderDriverKind.make("claudeAgent"),
@@ -249,22 +250,26 @@ const configFiles = Effect.gen(function* () {
     {
       agent: "Kiro",
       driver: ProviderDriverKind.make("kiro"),
-      path: path.join(providerRoot("kiro"), "settings", "mcp.json"),
+      path: path.join(providerRoot("kiro"), "home", ".kiro", "settings", "mcp.json"),
+      legacyPath: path.join(providerRoot("kiro"), "settings", "mcp.json"),
       parse: parseMcpServersJson,
     },
     {
       agent: "Antigravity",
       driver: ProviderDriverKind.make("antigravity"),
-      path: path.join(providerRoot("antigravity"), "mcp_config.json"),
+      path: path.join(providerRoot("antigravity"), "config", "mcp_config.json"),
+      legacyPath: path.join(providerRoot("antigravity"), "mcp_config.json"),
       parse: parseMcpServersJson,
     },
     {
       agent: "fx",
       driver: ProviderDriverKind.make("fx"),
-      path: path.join(providerRoot("fx"), "mcp.json"),
+      path: path.join(providerRoot("fx"), "fx", "mcp.json"),
+      legacyPath: path.join(providerRoot("fx"), "mcp.json"),
       parse: parseMcpServersJson,
     },
-  ] satisfies ReadonlyArray<ConfigFile>;
+  ];
+  return { baseDir, files };
 });
 
 /** Two files name the same server when everything T3 would save matches. */
@@ -321,8 +326,26 @@ const listFrom = Effect.fn("AgentMcpServers.listFrom")(function* (
       dropped: Array<string>;
     }
   >();
-  for (const config of yield* configFiles) {
-    const text = yield* fs.readFileString(config.path).pipe(Effect.option);
+  const { baseDir, files } = yield* configFiles;
+  const path = yield* Path.Path;
+  const base = yield* fs.realPath(baseDir).pipe(Effect.option);
+  if (Option.isNone(base)) return { servers: [] };
+  for (const config of files) {
+    const file =
+      config.legacyPath && !(yield* fs.exists(config.path).pipe(Effect.orElseSucceed(() => true)))
+        ? config.legacyPath
+        : config.path;
+    // A provider directory or config may be linked to the user's global CLI profile.
+    // Allow a symlinked app root but never automatically import through links below it.
+    const canonical = yield* fs.realPath(file).pipe(Effect.option);
+    if (
+      Option.isNone(canonical) ||
+      canonical.value !== path.join(base.value, path.relative(baseDir, file))
+    )
+      continue;
+    const info = yield* fs.stat(canonical.value).pipe(Effect.option);
+    if (Option.isNone(info) || info.value.type !== "File") continue;
+    const text = yield* fs.readFileString(canonical.value).pipe(Effect.option);
     if (Option.isNone(text)) continue;
     // A file the agent itself couldn't read either names nothing worth offering.
     const servers = yield* Effect.try({
@@ -333,7 +356,7 @@ const listFrom = Effect.fn("AgentMcpServers.listFrom")(function* (
       const source: AgentMcpServerSource = {
         agent: config.agent,
         driver: config.driver,
-        file: tilde(config.path),
+        file: tilde(file),
         ...(project === undefined ? {} : { project: tilde(project) }),
         ...(disabled ? { disabled } : {}),
       };

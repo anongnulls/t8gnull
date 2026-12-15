@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import { defaultInclude, defineConfig } from "vite-plus";
 import { Rolldown } from "vite-plus/pack";
 
-import { isDesktopRuntimeExternalDependency } from "../../scripts/lib/desktop-external-packages.ts";
+import { isBrowserImportDisabledByBuildEnv, isDesktopRuntimeExternalDependency } from "../../scripts/lib/desktop-external-packages.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
 const repoEnv = loadRepoEnv();
@@ -23,7 +23,7 @@ const devElectronCommand =
   NodeOS.platform() === "win32"
     ? "node scripts/dev-electron.mjs"
     : "exec node scripts/dev-electron.mjs";
-const disableBrowserImport = process.env.T8GNULL_DISABLE_BROWSER_IMPORT === "1";
+const disableBrowserImport = isBrowserImportDisabledByBuildEnv();
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Build config has no Effect runtime.
 const buildPlatform = process.env.T8GNULL_BUILD_PLATFORM?.trim() || NodeOS.platform();
 const publicConfigDefine = {

@@ -69,14 +69,13 @@ export class ElectronProtocol extends Context.Service<
 function makeDesktopContentSecurityPolicy(input: DesktopProtocolRegistrationInput): string {
   // t8gnull strict zero-egress CSP: loopback + app scheme only (zero remote scripts, zero wildcard http/https).
   const scriptSources = ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"];
-  const loopbackHttpSources = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"];
+  const loopbackHttpSources = ["http://127.0.0.1:*", "http://localhost:*"];
   const connectSources = [
     "'self'",
     "blob:",
     ...loopbackHttpSources,
     "ws://127.0.0.1:*",
     "ws://localhost:*",
-    "ws://[::1]:*",
   ];
   const loopbackList = loopbackHttpSources.join(" ");
 

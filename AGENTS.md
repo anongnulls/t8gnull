@@ -2,9 +2,9 @@
 
 ## Install, build and run
 
-Use Git, Bash, just 1.59.0, Node.js 26.15.0, pnpm 12.26.0, curl, tar with xz support and either shasum or sha256sum.
+Use Git, Bash, just 1.59.0, Node.js 26.15.0, pnpm 12.26.0, curl, tar with xz support and either shasum or sha256sum. The terminal build downloads Zig 0.17.0 unless a matching toolchain is available.
 On macOS use Xcode Command Line Tools and `sandbox-exec`, plus Rust with Cargo and a matching macOS target.
-Linux checks need GCC, `iproute2`, `util-linux`, `strace` and permission to use user and network namespaces. Install `pkg-config` and `libsecret-1-dev` on Debian or Ubuntu.
+Linux checks need GCC, `iproute2`, `util-linux`, `strace` and permission to use user and network namespaces.
 
 ```sh
 git clone https://github.com/tenignull/t8gnull.git

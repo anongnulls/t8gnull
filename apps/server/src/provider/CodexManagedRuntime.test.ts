@@ -25,9 +25,13 @@ import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeSettings = Schema.decodeSync(CodexSettings);
 
-it.live.each(["primary", "additional"] as const)(
-  "persisted managed Codex %s instance fails fast with ProviderSetupError instead of launching a deleted token helper",
-  (account) =>
+it.live.each(
+  (["managed", "local"] as const).flatMap((source) =>
+    (["primary", "additional"] as const).map((account) => ({ source, account })),
+  ),
+)(
+  "persisted $source Codex $account account requires CLI setup before acquiring a runtime or refreshing credentials",
+  ({ account, source }) =>
     Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make(
         account === "primary" ? "codex" : "codex-personal",
@@ -52,9 +56,9 @@ it.live.each(["primary", "additional"] as const)(
       });
       let acquisitions = 0;
       const executable = {
-        executablePath: "/user/bin/codex",
-        managedVersionDirectory: null,
-        source: "local" as const,
+        executablePath: source === "managed" ? "/tools/codex/bin/codex" : "/user/bin/codex",
+        managedVersionDirectory: source === "managed" ? "/tools/codex" : null,
+        source,
         version: "0.156.1",
       };
       const layerInstaller = Layer.mock(CodexInstallation.CodexInstallation)({
@@ -72,7 +76,7 @@ it.live.each(["primary", "additional"] as const)(
           clientId: "oaiapp_test",
           accessToken: "dummy-owned-access",
           refreshToken: "dummy-refresh",
-          expiresAt: (yield* Clock.currentTimeMillis) + 3_600_000,
+          expiresAt: (yield* Clock.currentTimeMillis) + 120_000,
           earliestRefreshAt: null,
           scopes: ["chatgpt.tokens.use.direct"],
           subject: "test-user",
@@ -83,7 +87,7 @@ it.live.each(["primary", "additional"] as const)(
           instanceId,
           enabled: true,
           config: decodeSettings({ setupMode: "managed", homePath: sharedHome }),
-          environment: {},
+          environment: { CODEX_HOME: "/fixture/host/.codex", OPENAI_API_KEY: "sentinel" },
         });
         const error = yield* Effect.flip(runtime.resolve);
         assert.instanceOf(error, ProviderSetupError);
@@ -92,6 +96,12 @@ it.live.each(["primary", "additional"] as const)(
         assert.strictEqual(error.detail, MANAGED_CODEX_DISABLED_DETAIL);
         assert.include(error.detail.toLowerCase(), "existing codex cli");
         assert.strictEqual(acquisitions, 0);
+        assert.strictEqual(runtime.homeLayout.sharedHomePath, sharedHome);
+        assert.strictEqual(
+          runtime.homeLayout.mode,
+          account === "primary" ? "direct" : "authOverlay",
+        );
+        assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(yield* store.get)), json);
 
         yield* runtime.auth.controller.logout(Effect.void);
         assert.equal(

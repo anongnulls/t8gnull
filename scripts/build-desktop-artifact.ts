@@ -2684,7 +2684,7 @@ const stageMacIcons = Effect.fn("build-desktop-artifact.stageMacIcons")(function
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const iconPngPath = path.join(stageResourcesDir, "icon.png");
-  const iconIcnsPath = path.join(stageResourcesDir, "icon.icns");
+  const iconIcnsPath = path.join(stageResourcesDir, "t8gnull.icns");
   const liquidGlassIconDir = path.join(stageResourcesDir, "t8gnull.icon");
 
   if (yield* fs.exists(liquidGlassIconDir)) {
@@ -2706,10 +2706,6 @@ const stageMacIcons = Effect.fn("build-desktop-artifact.stageMacIcons")(function
         path.join(stageResourcesDir, "Assets.car"),
       );
       yield* fs.copyFile(path.join(actoolOut, "t8gnull.icns"), iconIcnsPath);
-      yield* fs.copyFile(
-        path.join(actoolOut, "t8gnull.icns"),
-        path.join(stageResourcesDir, "t8gnull.icns"),
-      );
       if (yield* fs.exists(sourcePng)) {
         yield* runCommand(
           ChildProcess.make({})`sips -z 512 512 ${sourcePng} --out ${iconPngPath}`,
@@ -3072,7 +3068,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     const repoRoot = yield* RepoRoot;
     buildConfig.mac = {
       target: target === "dmg" ? [target, "zip"] : [target],
-      icon: "icon.icns",
+      icon: "t8gnull.icns",
       category: "public.app-category.developer-tools",
       extendInfo: {
         CFBundleIconName: "t8gnull",
@@ -4294,6 +4290,10 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   yield* fs.copyFile(
     path.join(repoRoot, "THIRD_PARTY_LICENSES.txt"),
     path.join(stagedLicensesDir, "THIRD_PARTY_LICENSES.txt"),
+  );
+  yield* fs.copyFile(
+    path.join(repoRoot, "apps/web/src/terminal/ghostty/fonts/SymbolsNerdFontMono-OFL.txt"),
+    path.join(stagedLicensesDir, "SymbolsNerdFontMono-OFL.txt"),
   );
   yield* fs.copyFile(
     path.join(repoRoot, "scripts/licenses/NODE_LICENSE.txt"),

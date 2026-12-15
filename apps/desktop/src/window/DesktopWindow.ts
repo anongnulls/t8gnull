@@ -22,6 +22,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopPrimaryPaste from "../app/DesktopPrimaryPaste.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
 import * as DesktopState from "../app/DesktopState.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import { getDesktopOrigin, getDesktopUrl } from "../electron/ElectronProtocol.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
@@ -113,6 +114,7 @@ type DesktopWindowRuntimeServices =
   | DesktopAppSettings.DesktopAppSettings
   | DesktopClientSettings.DesktopClientSettings
   | ElectronApp.ElectronApp
+  | ElectronDialog.ElectronDialog
   | ElectronMenu.ElectronMenu
   | ElectronShell.ElectronShell
   | ElectronTheme.ElectronTheme
@@ -366,6 +368,7 @@ export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const desktopState = yield* DesktopState.DesktopState;
   const assets = yield* DesktopAssets.DesktopAssets;
+  const electronDialog = yield* ElectronDialog.ElectronDialog;
   const electronMenu = yield* ElectronMenu.ElectronMenu;
   const electronShell = yield* ElectronShell.ElectronShell;
   const electronTheme = yield* ElectronTheme.ElectronTheme;
@@ -743,12 +746,42 @@ export const make = Effect.gen(function* () {
       void runPromise(previewManager.prepareWebview(contents));
     });
 
-    // Popups from every frame in this window arrive here without a caller, so only web links
-    // pass. The app opens editors and other applications over IPC.
+    // Neither popups nor top-level navigations prove a user gesture. Keep the
+    // destination in the main process and never put query data into the dialog.
+    let prompting = false;
+    const confirmWebLink = (rawUrl: string) => {
+      const link = ElectronShell.parseWebExternalUrl(rawUrl);
+      if (prompting || window.isDestroyed() || Option.isNone(link)) return;
+      prompting = true;
+      const destination = link.value;
+      void runPromise(
+        electronDialog
+          .showMessageBox(
+            {
+              type: "question",
+              buttons: [m(msg("Open")), m(msg("Cancel"))],
+              defaultId: 1,
+              cancelId: 1,
+              message: m(msg("Open this link in your browser?")),
+              detail: new URL(destination).origin,
+            },
+            window,
+          )
+          .pipe(
+            Effect.flatMap(({ response }) =>
+              response === 0 && !window.isDestroyed()
+                ? electronShell.openExternal(destination)
+                : Effect.succeed(false),
+            ),
+            Effect.orElseSucceed(() => false),
+            Effect.ensuring(Effect.sync(() => {
+              prompting = false;
+            })),
+          ),
+      );
+    };
     window.webContents.setWindowOpenHandler(({ url }) => {
-      if (Option.isSome(ElectronShell.parseWebExternalUrl(url))) {
-        void runPromise(electronShell.openExternal(url));
-      }
+      confirmWebLink(url);
       return { action: "deny" };
     });
     const rendererPermissions = new Set<string>([
@@ -789,9 +822,7 @@ export const make = Effect.gen(function* () {
       }
 
       event.preventDefault();
-      if (Option.isSome(ElectronShell.parseWebExternalUrl(url))) {
-        void runPromise(electronShell.openExternal(url));
-      }
+      confirmWebLink(url);
     });
 
     window.webContents.on("will-redirect", (event, url) => {
@@ -1052,9 +1083,9 @@ export const make = Effect.gen(function* () {
         isDevelopment: environment.isDevelopment,
       },
     );
-    if (yield* waitingForBackend) {
-      // The first synchronous bootstrap IPC needs the bound endpoint. The ready pipe
-      // releases this navigation while server-side services continue starting.
+    // Bundled web assets load in parallel with the initial bind. The renderer waits
+    // before starting app services. Keep the navigation barrier for dev and restarts.
+    if ((environment.isDevelopment || backendHasStarted) && (yield* waitingForBackend)) {
       pendingMainApplicationLoad = loadApplication;
     } else {
       pendingMainApplicationLoad = undefined;
@@ -1131,7 +1162,8 @@ export const make = Effect.gen(function* () {
     // Only the main renderer loads the app preload that listens on these channels.
     const existingWindow = yield* electronWindow.main;
     if (
-      (Option.isNone(existingWindow) && (!reveal || (yield* waitingForBackend))) ||
+      (Option.isNone(existingWindow) && !reveal) ||
+      ((!backendHasStarted || Option.isNone(existingWindow)) && (yield* waitingForBackend)) ||
       pendingMainApplicationLoad !== undefined
     ) {
       return;

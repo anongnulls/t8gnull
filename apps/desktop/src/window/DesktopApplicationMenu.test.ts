@@ -170,12 +170,12 @@ const buildInformationFromMacMenu = (state: Partial<DesktopUpdateState>) =>
       { platform: "darwin" },
       {
         state: {
-            ...createInitialDesktopUpdateState(
-              "0.1.5",
-              { hostArch: "arm64", appArch: "arm64", runningUnderArm64Translation: false },
-              "latest",
-            ),
-            ...state,
+          ...createInitialDesktopUpdateState(
+            "0.1.5",
+            { hostArch: "arm64", appArch: "arm64", runningUnderArm64Translation: false },
+            "latest",
+          ),
+          ...state,
         },
         shownMessageBox,
       },
@@ -312,7 +312,7 @@ describe("DesktopApplicationMenu", () => {
     }),
   );
 
-  it.effect("never binds Cmd/Ctrl+W to closing the window", () =>
+  it.effect("prioritizes DevTools and only offers Close Window on macOS", () =>
     Effect.gen(function* () {
       for (const platform of ["darwin", "linux", "win32"] as const) {
         const applicationMenuTemplate =
@@ -340,7 +340,10 @@ describe("DesktopApplicationMenu", () => {
           platform,
         );
         const closeTools = items.find((item) => item.accelerator === "CmdOrCtrl+W");
-        assert.equal(closeTools?.label, "Close Developer Tools", platform);
+        const mac = platform === "darwin";
+        assert.equal(closeTools?.label, mac ? "Close Window" : "Close Developer Tools", platform);
+        assert.equal(closeTools?.visible, mac, platform);
+        const window = { close: vi.fn() };
         assert.isFunction(closeTools?.click);
         const appContents = {
           isDestroyed: () => false,
@@ -358,12 +361,22 @@ describe("DesktopApplicationMenu", () => {
             appContents as unknown as Electron.WebContents,
             inspectedContents as unknown as Electron.WebContents,
           ]);
-        closeTools?.click?.({} as Electron.MenuItem, undefined, {} as KeyboardEvent);
+        closeTools?.click?.(
+          {} as Electron.MenuItem,
+          window as unknown as Electron.BrowserWindow,
+          {} as KeyboardEvent,
+        );
+        assert.equal(window.close.mock.calls.length, 0);
         assert.equal(inspectedContents.closeDevTools.mock.calls.length, 1);
         assert.equal(appContents.closeDevTools.mock.calls.length, 0);
 
         allContents.mockReturnValue([appContents as unknown as Electron.WebContents]);
-        closeTools?.click?.({} as Electron.MenuItem, undefined, {} as KeyboardEvent);
+        closeTools?.click?.(
+          {} as Electron.MenuItem,
+          window as unknown as Electron.BrowserWindow,
+          {} as KeyboardEvent,
+        );
+        assert.equal(window.close.mock.calls.length, mac ? 1 : 0);
         assert.equal(appContents.closeDevTools.mock.calls.length, 0);
       }
     }),
