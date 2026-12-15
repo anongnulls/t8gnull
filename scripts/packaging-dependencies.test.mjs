@@ -53,7 +53,7 @@ NodeTest.test("ASAR packaging preserves nested files and unpack patterns", async
   await NodeFSP.writeFile(NodePath.join(source, "lib", "a.js"), "script");
   await NodeFSP.writeFile(NodePath.join(source, "lib", "b.node"), "binary");
   const asar = builder("@electron/asar");
-  await asar.createPackageWithOptions(source, archive, { unpack: "**/*.node" });
+  await asar.createPackageWithOptions(source, archive, { unpack: "*.node" });
   NodeAssert.equal(asar.extractFile(archive, "lib/a.js").toString(), "script");
   NodeAssert.equal(
     await NodeFSP.readFile(NodePath.join(archive + ".unpacked", "lib", "b.node"), "utf8"),
