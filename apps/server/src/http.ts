@@ -1,9 +1,5 @@
 import * as Mime from "effect/http/Mime";
-import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
-  EnvironmentHttpApi,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
 import { getEgressFirewallStats } from "@t3tools/shared/security/egressFirewall";
 import { parse as parsePublicSuffix } from "tldts";
 import { getDefaultLocalVault } from "@t3tools/shared/security/localVault";
@@ -48,7 +44,6 @@ import {
   HttpServerRequest,
   HttpServerRespondable,
 } from "effect/http";
-import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import type { OtlpTracer } from "effect/observability";
 
 import * as ServerConfig from "./config.ts";
@@ -63,12 +58,10 @@ import {
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import {
-  annotateEnvironmentRequest,
   failEnvironmentScopeRequired,
   failEnvironmentAuthInvalid,
   failEnvironmentInternal,
 } from "./auth/http.ts";
-import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import { matchesIfNoneMatch, weakFileEtag } from "./httpConditional.ts";
 import { requestUrl } from "./requestUrl.ts";
 
@@ -468,21 +461,6 @@ const authenticateRawRouteWithScope =
       return yield* failEnvironmentScopeRequired(scope);
     }
   });
-
-export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
-  EnvironmentHttpApi,
-  "metadata",
-  Effect.fnUntraced(function* (handlers) {
-    const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
-    return handlers.handle(
-      "descriptor",
-      Effect.fn("environment.metadata.descriptor")(function* (args) {
-        yield* annotateEnvironmentRequest(args.endpoint.name);
-        return yield* serverEnvironment.getDescriptor;
-      }),
-    );
-  }),
-);
 
 class DecodeOtlpTraceRecordsError extends Schema.TaggedError<DecodeOtlpTraceRecordsError>()(
   "DecodeOtlpTraceRecordsError",

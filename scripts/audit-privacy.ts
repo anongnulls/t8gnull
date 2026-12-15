@@ -342,6 +342,7 @@ function auditCompiledDist(): void {
       archive,
     );
     roots.push(app + "/Helpers", app + "/MacOS", app + "/Resources/app.asar.unpacked");
+    roots.push(app + "/Resources/server-compile-cache");
     const plistPath = NodePath.join(REPO_ROOT, app + "/Info.plist");
     if (NodeFS.existsSync(plistPath) && !NodeFS.readFileSync(plistPath, "utf8").includes("NSHumanReadableCopyright")) {
       findings.push({ rule: "missing-app-copyright", file: app + "/Info.plist", detail: "Missing NSHumanReadableCopyright" });

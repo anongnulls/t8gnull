@@ -1,6 +1,7 @@
 /* oxlint-disable t3code/no-global-process-runtime -- Runs in the packaged engine before an Effect runtime exists. */
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeModule from "node:module";
 import * as NodeV8 from "node:v8";
@@ -151,21 +152,47 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
     : NodeFS.existsSync(NodePath.join(resources, "server.asar"))
       ? "server.asar"
       : "app.asar";
-  const dist = NodePath.join(resources, archive, "apps/server/dist");
+  // Bytecode embeds the module URL. Compile an anonymous copy so the signed
+  // cache cannot disclose the builder's checkout or home directory.
+  const temp = process.platform === "win32" ? NodeOS.tmpdir() : "/tmp";
+  const dist = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(temp, "t8gnull-cache-")));
+  try {
+    const source = NodePath.join(resources, archive, "apps/server/dist");
+    for (const file of NodeFS.readdirSync(source)) {
+      if (file.endsWith(".mjs"))
+        NodeFS.copyFileSync(NodePath.join(source, file), NodePath.join(dist, file));
+    }
+    const dependencies = NodePath.join(resources, archive, "node_modules");
+    if (NodeFS.existsSync(dependencies)) {
+      NodeFS.symlinkSync(dependencies, NodePath.join(dist, "node_modules"), "junction");
+    }
+    await prepareModules(dist, prepared, archive);
+  } finally {
+    NodeFS.rmSync(dist, { recursive: true, force: true });
+  }
+}
+
+async function prepareModules(dist: string, prepared: string, archive: string): Promise<void> {
   NodeFS.mkdirSync(prepared, { recursive: true });
   const result = NodeModule.enableCompileCache({ directory: prepared, portable: true });
   if (result.status !== NodeModule.constants.compileCacheStatus.ENABLED)
     throw new Error("Cannot enable release compile cache");
   const files = NodeFS.readdirSync(dist);
-  const cli = files.find((file) => /^binCli-.*\.mjs$/.test(file));
-  if (!cli) throw new Error("Missing bundled server CLI");
-  const servers = files.filter((file) => /^server-.*\.mjs$/.test(file));
-  if (servers.length > 1) throw new Error("Ambiguous bundled server entry");
-  const server = servers[0];
-  if (!server) throw new Error("Missing bundled server entry");
-  await import(NodeURL.pathToFileURL(NodePath.join(dist, cli)).href);
-  // The CLI loads the server dynamically; importing its declarative layers does not launch them.
-  await import(NodeURL.pathToFileURL(NodePath.join(dist, server)).href);
+  // Dynamic imports keep the serve fast path and desktop startup layers out of the CLI graph.
+  const modules = [
+    "binCli",
+    "binServeFastPath",
+    "serverStartup",
+    "desktopAuthStartup",
+    "server",
+  ].map((prefix) => {
+    const matches = files.filter((file) => file.startsWith(`${prefix}-`) && file.endsWith(".mjs"));
+    if (matches.length !== 1) throw new Error(`Expected one bundled ${prefix} entry`);
+    return matches[0]!;
+  });
+  for (const file of modules) {
+    await import(NodeURL.pathToFileURL(NodePath.join(dist, file)).href);
+  }
   NodeModule.flushCompileCache();
   const active = NodeModule.getCompileCacheDir()!;
   const entries = files
@@ -176,7 +203,7 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
       NodeFS.copyFileSync(NodePath.join(active, key), NodePath.join(prepared, key));
       return [{ module: `${archive}/apps/server/dist/${file}`, file: key }];
     });
-  if (![cli, server].every((file) => entries.some((entry) => entry.module.endsWith(`/${file}`))))
+  if (!modules.every((file) => entries.some((entry) => entry.module.endsWith(`/${file}`))))
     throw new Error("Packaged engine cache key format is unsupported");
   NodeFS.writeFileSync(
     NodePath.join(prepared, "manifest.json"),

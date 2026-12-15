@@ -89,7 +89,8 @@ const makeLayerRoutes = (
   );
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const ORIGIN = "https://box.example.ts.net";
+// A forwarded scheme is untrusted. The test server receives a direct HTTP request.
+const ORIGIN = "http://box.example.ts.net";
 const REDIRECT = "http://localhost/callback";
 const verifier = "a".repeat(43) + "-verifier-for-tests";
 const challenge = "DeB41nTVkPwpbbYecrnqtVq7VXLezustdHAK4SWt13c";
@@ -732,7 +733,7 @@ it.live("an app approval code approves only an app sign-in, at its own level", (
 );
 
 it.effect(
-  "sends an app sign-in on the linked tunnel to the hosted app, and a link to its own page",
+  "keeps both app and link approvals on the issuing server even with legacy tunnel settings",
   () =>
     Effect.gen(function* () {
       const handoff = (tunnelHostname: string, peerLink = false) =>
@@ -761,11 +762,7 @@ it.effect(
         );
 
       const onTunnel = yield* handoff("box.example.ts.net");
-      const hosted = new URL(onTunnel.location);
-      expect(`${hosted.origin}${hosted.pathname}`).toBe("https://app.t3.codes/approve-agent");
-      expect(hosted.searchParams.get("environment")).toEqual(expect.any(String));
-      hosted.searchParams.delete("environment");
-      expect(hosted.searchParams.toString()).toBe(onTunnel.query);
+      expect(onTunnel.location).toBe(`/connect-agent?${onTunnel.query}`);
 
       const elsewhere = yield* handoff("other.t3coderelay.com");
       expect(elsewhere.location).toBe(`/connect-agent?${elsewhere.query}`);

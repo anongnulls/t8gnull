@@ -1244,11 +1244,6 @@ function OpenCommandPaletteDialog(props: {
     });
   };
 
-  const openSourceControlSettings = () => {
-    setOpen(false);
-    void navigate({ to: "/settings/general" });
-  };
-
   const buildAddProjectSourceGroups = (
     environmentId: EnvironmentId,
     readinessBySource: AddProjectRemoteSourceReadiness,
@@ -1296,7 +1291,7 @@ function OpenCommandPaletteDialog(props: {
           ? gt`Clone from a remote URL`
           : gt`Clone ${{ source: label }} ${{ hint: addProjectRemoteSourcePathHint(source, messages) }}`;
       const readiness = readinessBySource(source);
-      const disabledHint = readiness.hint;
+      const setupHint = readiness.hint ?? gt`Set up the provider CLI on the selected computer.`;
 
       const titleTrailingContent = readiness.ready ? undefined : (
         <span className="ml-auto">
@@ -1306,16 +1301,17 @@ function OpenCommandPaletteDialog(props: {
                 variant="warning-outline"
                 size="micro"
                 onClick={() => {
-                  openSourceControlSettings();
+                  toastManager.add({
+                    type: "info",
+                    title: gt`Setup required`,
+                    description: setupHint,
+                  });
                 }}
               >
                 <T>Setup Required</T>
               </Button>
             }
-            label={
-              disabledHint ??
-              gt`Open Settings -> Source control & issues to configure this provider.`
-            }
+            label={setupHint}
             side="left"
             align="end"
           />

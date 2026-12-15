@@ -1308,14 +1308,18 @@ const MOVED_SECTION_ANCHORS: ReadonlyMap<string, SettingsPath> = new Map([
 
 /** Where an old settings link now lives. Its anchor finds the page its row moved to. */
 export function movedSettingsPath(pathname: string, hash: string): SettingsPath | null {
-  if (!SPLIT_SETTINGS_PATHS.has(pathname)) return null;
+  const path = pathname.toLowerCase().replace(/\/+$/, "");
+  const stripped = STRIPPED_SETTINGS_PATHS.has(path);
+  if (!SPLIT_SETTINGS_PATHS.has(path)) return stripped ? "/settings/general" : null;
   const items: readonly SettingsSearchItem[] = SETTINGS_SEARCH_ITEMS;
   const anchored = hash
     ? (items.find((item) => item.id === hash) ?? items.find((item) => item.targetId === hash))
     : undefined;
   const to =
-    anchored?.to ?? MOVED_SECTION_ANCHORS.get(hash) ?? RENAMED_SETTINGS_PATHS.get(pathname) ?? null;
-  return to === pathname ? null : to;
+    anchored?.to ?? MOVED_SECTION_ANCHORS.get(hash) ?? RENAMED_SETTINGS_PATHS.get(path) ?? null;
+  // A legacy hash can point back to a removed page. Never bounce back from General.
+  if (!to || STRIPPED_SETTINGS_PATHS.has(to)) return stripped ? "/settings/general" : null;
+  return to === path ? null : to;
 }
 
 export function getSettingsSearchTargetScope(targetId: string) {
@@ -1406,7 +1410,7 @@ export function useSearchableSetting() {
   };
 }
 
-const STRIPPED_SETTINGS_PATHS = new Set<SettingsPath>([
+const STRIPPED_SETTINGS_PATHS: ReadonlySet<string> = new Set([
   "/settings/voice",
   "/settings/devices",
   "/settings/source-control",

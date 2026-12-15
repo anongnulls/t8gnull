@@ -6,6 +6,14 @@ import * as NodeURL from "node:url";
 import { expect, it } from "vite-plus/test";
 import { cacheKey, seedPreparedCache } from "./server-compile-cache.ts";
 
+const startupLayers = ["binServeFastPath", "serverStartup", "desktopAuthStartup"];
+
+function writeStartupLayers(dist: string) {
+  for (const layer of startupLayers) {
+    NodeFS.writeFileSync(NodePath.join(dist, `${layer}-fixture.mjs`), "export const layer = true;");
+  }
+}
+
 it.each([
   { platform: "linux", hostArch: "x64", arch: 3, reason: "unexecutable target linux/arm64" },
   { platform: "darwin", hostArch: "arm64", arch: 3, reason: "untrusted bundle", untrusted: true },
@@ -65,6 +73,7 @@ it.each([
       NodeFS.writeFileSync(NodePath.join(resources, "icon.icns"), "fixture icon");
     }
     NodeFS.mkdirSync(NodePath.dirname(helper), { recursive: true });
+    writeStartupLayers(dist);
     NodeFS.writeFileSync(NodePath.join(dist, "binCli-fixture.mjs"), "export const answer = 42;");
     NodeFS.writeFileSync(NodePath.join(dist, "server-fixture.mjs"), "export const answer = 43;");
     NodeFS.writeFileSync(
@@ -111,20 +120,17 @@ it.each([
     const manifest = JSON.parse(
       NodeFS.readFileSync(NodePath.join(resources, "server-compile-cache/manifest.json"), "utf8"),
     );
-    expect(
-      manifest.entries.sort((a: { module: string }, b: { module: string }) =>
-        a.module.localeCompare(b.module),
-      ),
-    ).toEqual([
-      {
-        module: "app.asar/apps/server/dist/binCli-fixture.mjs",
+    expect(manifest.entries).toHaveLength(5);
+    for (const layer of ["binCli", "server", ...startupLayers]) {
+      expect(manifest.entries).toContainEqual({
+        module: `app.asar/apps/server/dist/${layer}-fixture.mjs`,
         file: expect.stringMatching(/^[a-f0-9]{8}$/),
-      },
-      {
-        module: "app.asar/apps/server/dist/server-fixture.mjs",
-        file: expect.stringMatching(/^[a-f0-9]{8}$/),
-      },
-    ]);
+      });
+    }
+    for (const { file } of manifest.entries) {
+      const bytes = NodeFS.readFileSync(NodePath.join(resources, "server-compile-cache", file));
+      expect(bytes.includes(NodeURL.pathToFileURL(root).href)).toBe(false);
+    }
     expect(
       NodeFS.statSync(NodePath.join(resources, "server-compile-cache", manifest.entries[0].file))
         .size,
@@ -179,8 +185,8 @@ it("seeds relocated cache entries without allowing writes into shipped resources
   }
 });
 
-it.each(["app"])(
-  "generates %s.asar cache with the consumer engine and falls back after damage",
+it.each(["app.asar", "app.asar.unpacked"])(
+  "generates %s cache with the consumer engine and falls back after damage",
   async (archive) => {
     const { spawnSync } = await import("node:child_process");
     const helper = new URL("./server-compile-cache.ts", import.meta.url).href;
@@ -204,14 +210,15 @@ it.each(["app"])(
     try {
       const producer = NodePath.join(root, "producer", "resources");
       const consumer = NodePath.join(root, "relocated", "resources");
-      const relative = `${archive}.asar/apps/server/dist/binCli-fixture.mjs`;
+      const relative = `${archive}/apps/server/dist/binCli-fixture.mjs`;
       NodeFS.mkdirSync(NodePath.dirname(NodePath.join(producer, relative)), { recursive: true });
+      writeStartupLayers(NodePath.dirname(NodePath.join(producer, relative)));
       NodeFS.writeFileSync(
         NodePath.join(producer, relative),
         "export const answer = 42; export const loadServer = () => import('./server-fixture.mjs');",
       );
       NodeFS.writeFileSync(
-        NodePath.join(producer, `${archive}.asar/apps/server/dist/server-fixture.mjs`),
+        NodePath.join(producer, `${archive}/apps/server/dist/server-fixture.mjs`),
         "export const answer = 43;",
       );
       run(
@@ -228,6 +235,44 @@ it.each(["app"])(
         const first = consume("first-user");
         expect(first).toMatch(/binCli-fixture\.mjs was accepted/);
         expect(first).toMatch(/server-fixture\.mjs was accepted/);
+        if (archive === "app.asar.unpacked" && NodePath.sep === "/") {
+          const preload = new URL("../../apps/desktop/src/compileCache.ts", import.meta.url).href;
+          const entry = NodePath.join(consumer, archive, "apps/server/dist/bin.mjs");
+          const imports = startupLayers.map(
+            (layer) =>
+              NodeURL.pathToFileURL(NodePath.join(NodePath.dirname(entry), `${layer}-fixture.mjs`))
+                .href,
+          );
+          for (const [platform, executable] of [
+            ["darwin", "../Helpers/t8gnull-server"],
+            ["linux", "t8gnull-server"],
+            ["other", "unrelated"],
+          ] as const) {
+            const profile = NodePath.join(root, platform);
+            const stderr = run(`
+              delete process.env.ELECTRON_RUN_AS_NODE;
+              delete process.env.APPIMAGE;
+              if (${platform === "linux"}) process.env.APPIMAGE = "fixture";
+              process.env.T8GNULL_HOME = ${JSON.stringify(profile)};
+              process.argv[1] = ${JSON.stringify(entry)};
+              Object.defineProperty(process, "execPath", { value: ${JSON.stringify(NodePath.resolve(consumer, executable))} });
+              await import(${JSON.stringify(preload)});
+              for (const url of ${JSON.stringify(imports)}) {
+                if (!(await import(url)).layer) throw Error("startup failed");
+              }
+            `);
+            for (const layer of startupLayers) {
+              expect(stderr.includes(`${layer}-fixture.mjs was accepted`)).toBe(
+                platform !== "other",
+              );
+            }
+            if (platform === "linux") {
+              expect(NodeFS.readdirSync(NodePath.join(profile, "compile-cache/server"))).toEqual(
+                [],
+              );
+            }
+          }
+        }
         expect(consume("appimage-user", true)).toContain("was accepted");
         expect(NodeFS.readdirSync(NodePath.join(root, "appimage-user", "server"))).toEqual([]);
       } finally {

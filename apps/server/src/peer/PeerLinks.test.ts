@@ -177,6 +177,31 @@ it.effect("links with a pairing code, and the peer holds its agents to the limit
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect("discovery cannot overwrite the selected computer name", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      const pairing = yield* b.auth.issuePairingCredential({
+        access: "auto",
+        purpose: "peer-link",
+      });
+      const linked = yield* a.links.link({
+        url: b.url,
+        pairingCode: pairing.credential,
+        access: "auto",
+        expectedEnvironmentId: box.environmentId,
+        expectedLabel: "Selected computer",
+      });
+      expect(linked.label).toBe("Selected computer");
+      yield* Ref.set(b.descriptor, { ...box, label: "Computer 12345678" });
+      expect((yield* a.links.list)[0]?.label).toBe(linked.label);
+      expect((yield* a.links.resolve(box.environmentId)).link.label).toBe(linked.label);
+      expect((yield* a.links.names)[0]?.label).toBe(linked.label);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("the peer names a linked environment by its current name after it is renamed", () =>
   Effect.scoped(
     Effect.gen(function* () {

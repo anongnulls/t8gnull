@@ -3297,9 +3297,20 @@ it.layer(
   });
 
   describe("checkClaudeProviderStatus", () => {
+    // Real driver instances supply a private HOME. Give the mocked CLI its own
+    // scoped directory too, so macOS can initialize its isolated keychain.
+    const checkIsolatedClaudeStatus = Effect.fnUntraced(function* (
+      ...args: Parameters<typeof checkClaudeProviderStatus>
+    ) {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "claude-status-" });
+      args[2] = { ...args[2], HOME: home };
+      return yield* checkClaudeProviderStatus(...args);
+    });
+
     it.effect("adds models Claude Code reports that the catalog does not know", () =>
       Effect.gen(function* () {
-        const status = yield* checkClaudeProviderStatus(
+        const status = yield* checkIsolatedClaudeStatus(
           {
             ...defaultClaudeSettings,
             customModels: [{ slug: "gateway/kimi-3[1m]", name: "Kimi (mine)" }],
@@ -3376,7 +3387,7 @@ it.layer(
         );
         const settings = { ...defaultClaudeSettings, homePath };
 
-        const status = yield* checkClaudeProviderStatus(settings, claudeCapabilities(), {
+        const status = yield* checkIsolatedClaudeStatus(settings, claudeCapabilities(), {
           ANTHROPIC_BASE_URL: "",
         });
         assert.deepStrictEqual(status.skills, []);
@@ -3404,7 +3415,7 @@ it.layer(
 
     it.effect("reports a logged-out CLI as unauthenticated", () =>
       Effect.gen(function* () {
-        const status = yield* checkClaudeProviderStatus(
+        const status = yield* checkIsolatedClaudeStatus(
           defaultClaudeSettings,
           claudeCapabilities({
             tokenSource: "none",
@@ -3441,7 +3452,7 @@ it.layer(
           ANTHROPIC_BASE_URL: baseUrl,
           ...(overrides.length === 0 ? { T8GNULL_ALLOW_AMBIENT_AUTH: "1" } : {}),
         });
-        const status = yield* checkClaudeProviderStatus(
+        const status = yield* checkIsolatedClaudeStatus(
           defaultClaudeSettings,
           claudeCapabilities({
             tokenSource: "none",
@@ -3492,7 +3503,7 @@ it.layer(
             path.join(stateDir, ".claude", "settings.json"),
             JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://state-dir.example" } }),
           );
-          const status = yield* checkClaudeProviderStatus(
+          const status = yield* checkIsolatedClaudeStatus(
             { ...defaultClaudeSettings, homePath: configDir },
             claudeCapabilities({
               tokenSource: "ANTHROPIC_AUTH_TOKEN",
@@ -3524,7 +3535,7 @@ it.layer(
             [{ name: "ANTHROPIC_BASE_URL", value: baseUrl, sensitive: false }],
             { ANTHROPIC_BASE_URL: "https://proxy.example/api" },
           );
-          const status = yield* checkClaudeProviderStatus(
+          const status = yield* checkIsolatedClaudeStatus(
             defaultClaudeSettings,
             claudeCapabilities({
               tokenSource: "none",
@@ -3549,7 +3560,7 @@ it.layer(
 
     it.effect("keeps an API key install authenticated when it reports no token source", () =>
       Effect.gen(function* () {
-        const status = yield* checkClaudeProviderStatus(
+        const status = yield* checkIsolatedClaudeStatus(
           defaultClaudeSettings,
           claudeCapabilities({
             tokenSource: "none",
@@ -3573,7 +3584,7 @@ it.layer(
 
     it.effect("keeps a CLI that says nothing about its account authenticated", () =>
       Effect.gen(function* () {
-        const status = yield* checkClaudeProviderStatus(
+        const status = yield* checkIsolatedClaudeStatus(
           defaultClaudeSettings,
           claudeCapabilities(),
         );

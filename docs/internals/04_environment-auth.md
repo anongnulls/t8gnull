@@ -5,6 +5,16 @@ owns the work, even if it reaches that environment over an SSH tunnel. The permi
 there determine what the client can do. For reporting instructions, see
 [SECURITY.md](../../SECURITY.md).
 
+## Discovery before pairing
+
+The discovery endpoint returns the persistent environment ID, a short label derived from that
+ID, the server and protocol versions, the database migration number when available, and the
+flags needed to pair and resume a workspace. Clients use the ID to check that an address
+still points to the selected environment. Anyone able to reach the endpoint can read this
+information. The response omits the computer name, custom display name, operating system,
+hardware and installation paths. An authenticated workspace receives the full environment
+description.
+
 ## Scoped sessions and delegation
 
 - **Pairing.** The server intersects the requested permissions with the pairing grant. An exchange

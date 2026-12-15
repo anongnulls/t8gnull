@@ -573,7 +573,10 @@ const make = Effect.gen(function* () {
     const now = yield* DateTime.now;
     const linked: PeerLink = {
       environmentId: peer.environmentId,
-      label: peer.label,
+      label:
+        (input.expectedEnvironmentId === peer.environmentId ? input.expectedLabel : undefined) ??
+        stored?.label ??
+        peer.label,
       urls: origins,
       access: input.access,
       linkedAt: now,
@@ -626,15 +629,7 @@ const make = Effect.gen(function* () {
   const linkUnlessLinked: PeerLinks["Service"]["linkUnlessLinked"] = (input) =>
     linkWith(input, true);
 
-  /** A peer's label follows its machine name, so the link takes the one its own address answers with. */
-  const withLabel = (link: PeerLink, label: string) =>
-    label === link.label
-      ? Effect.succeed(link)
-      : sql`
-          UPDATE peer_environment_links SET label = ${label}
-          WHERE environment_id = ${link.environmentId}
-        `.pipe(Effect.ignoreCause({ log: true }), Effect.as({ ...link, label }));
-
+  // Anonymous liveness probes must not rename an already paired computer.
   const statusOf = Effect.fn("PeerLinks.statusOf")(function* (
     link: PeerLink,
     now: DateTime.Utc,
@@ -648,7 +643,7 @@ const make = Effect.gen(function* () {
       ),
     ).pipe(Effect.timeoutOption(LIST_PROBE_TIMEOUT), Effect.orElseSucceed(Option.none));
     if (Option.isNone(answered)) return { ...link, status: "unreachable" };
-    return { ...(yield* withLabel(link, answered.value.label)), status: "reachable" };
+    return { ...link, status: "reachable" };
   });
 
   const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
@@ -805,7 +800,7 @@ const make = Effect.gen(function* () {
         });
       }
       return {
-        link: yield* withLabel(link, peer.label),
+        link,
         url,
         token: new TextDecoder().decode(stored.value),
         capabilities: peer.capabilities,
