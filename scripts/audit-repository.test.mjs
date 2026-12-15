@@ -1,12 +1,17 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 
 import {
+  auditInstalledPackageLicenses,
+  auditOAuthClientIds,
   inspectRepository,
   checkLock,
   maskActions,
   defaultColors,
+  evaluateSpdxTier3,
   localPath,
   validateFiles,
   validateMetadata,
@@ -167,4 +172,88 @@ NodeTest.test("a recording overlay may retain its alternate palette only on the 
   NodeAssert.ok(!defaultColors(path, fallback).includes(color));
   const active = "this.theme.monochrome ? " + color + " : this.theme.primary";
   NodeAssert.ok(defaultColors(path, active).includes(color));
+});
+
+NodeTest.test("SPDX Tier-3 evaluator blocks strong copyleft, source-available, and Commons-Clause while respecting OR and BSL-1.0", () => {
+  // Permissive, Boost BSL-1.0, LGPL, and permissive-OR dual licenses pass.
+  for (const ok of [
+    "MIT",
+    "Apache-2.0",
+    "BSL-1.0",
+    "LGPL-2.1-or-later",
+    "(MIT OR GPL-3.0-or-later)",
+    "(MPL-2.0 OR Apache-2.0)",
+    "(Apache-2.0 AND OFL-1.1)",
+  ]) {
+    NodeAssert.equal(evaluateSpdxTier3(ok).status, "ok", `expected ok for ${ok}`);
+  }
+  // Tier-3 tokens are hard-blocked (including AND with MIT, OR of two Tier-3 licenses, and Commons-Clause).
+  for (const blocked of [
+    "GPL-3.0-only",
+    "GPL-2.0-or-later",
+    "AGPL-3.0-only",
+    "SSPL-1.0",
+    "BSL-1.1",
+    "BUSL-1.1",
+    "FSL-1.1-MIT",
+    "CC-BY-NC-4.0",
+    "PolyForm-Noncommercial-1.0.0",
+    "UNLICENSED",
+    "Apache-2.0 WITH Commons-Clause",
+    "(MIT AND GPL-3.0-only)",
+    "(GPL-2.0-only OR AGPL-3.0-only)",
+  ]) {
+    NodeAssert.equal(evaluateSpdxTier3(blocked).status, "hard-tier3", `expected hard-tier3 for ${blocked}`);
+  }
+  NodeAssert.equal(evaluateSpdxTier3("SEE LICENSE IN README.md").status, "source-only-exception");
+});
+
+NodeTest.test("installed package license audit rejects Tier-3 and unapproved custom licenses", () => {
+  const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t8gnull-lic-audit-"));
+  try {
+    const gplDir = NodePath.join(tmp, "node_modules", ".pnpm", "evil@1.0.0", "node_modules", "evil");
+    const customDir = NodePath.join(tmp, "node_modules", ".pnpm", "sdk@1.0.0", "node_modules", "@vendor", "sdk");
+    const dualDir = NodePath.join(tmp, "node_modules", ".pnpm", "dual@1.0.0", "node_modules", "dual");
+    NodeFS.mkdirSync(gplDir, { recursive: true });
+    NodeFS.mkdirSync(customDir, { recursive: true });
+    NodeFS.mkdirSync(dualDir, { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(gplDir, "package.json"), JSON.stringify({ name: "evil", version: "1.0.0", license: "GPL-3.0-only" }));
+    NodeFS.writeFileSync(NodePath.join(customDir, "package.json"), JSON.stringify({ name: "@vendor/sdk", version: "1.0.0", license: "SEE LICENSE IN README.md" }));
+    NodeFS.writeFileSync(NodePath.join(dualDir, "package.json"), JSON.stringify({ name: "dual", version: "1.0.0", license: "(MIT OR GPL-3.0-or-later)" }));
+
+    // Without allowlist, both evil (hard Tier-3) and @vendor/sdk (unapproved custom) fail; dual passes.
+    const unapproved = auditInstalledPackageLicenses(tmp, { allowedSourceOnlyExternalDeps: [] }, []);
+    NodeAssert.equal(unapproved.violations.length, 2);
+    // Even if evil is added to allowedSourceOnlyExternalDeps, hard Tier-3 is NEVER exempted; @vendor/sdk is exempted.
+    const approved = auditInstalledPackageLicenses(
+      tmp,
+      { allowedSourceOnlyExternalDeps: [{ package: "@vendor/sdk" }, { package: "evil" }] },
+      [],
+    );
+    NodeAssert.equal(approved.violations.length, 1);
+    NodeAssert.match(approved.violations[0].detail, /evil@1\.0\.0/);
+  } finally {
+    NodeFS.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+NodeTest.test("Group-1 OAuth client IDs are unconditionally rejected and embedded IDs require strip-manifest allowlist", () => {
+  const googleClientId = "123456789012-abcdefghijklmnopqrstuvwxyz123456.apps.googleusercontent.com";
+  const githubClientId = "Iv1.0123456789abcdef";
+  const embeddedId = "oaiapp_exampleclient123";
+
+  NodeAssert.equal(auditOAuthClientIds(`const id = "${googleClientId}";`, [googleClientId]).length, 1);
+  NodeAssert.equal(auditOAuthClientIds(`const id = "${githubClientId}";`, [githubClientId]).length, 1);
+  NodeAssert.equal(auditOAuthClientIds(`const ua = "GitHubCopilotChat/1.0";`, []).length, 1);
+  NodeAssert.equal(auditOAuthClientIds(`const id = "${embeddedId}";`, []).length, 1);
+  NodeAssert.equal(auditOAuthClientIds(`const id = "${embeddedId}";`, [embeddedId]).length, 0);
+
+  // validateMetadata rejects Group-1 OAuth IDs in allowedOAuthClientIds and hard Tier-3 in allowedSourceOnlyExternalDeps.
+  const badOAuth = structuredClone(metadata);
+  badOAuth[1].allowedOAuthClientIds = [googleClientId];
+  NodeAssert.throws(() => validateMetadata(...badOAuth), /Group-1/);
+
+  const badTier3 = structuredClone(metadata);
+  badTier3[1].allowedSourceOnlyExternalDeps[0].license = "GPL-3.0-only";
+  NodeAssert.throws(() => validateMetadata(...badTier3), /Tier-3/);
 });

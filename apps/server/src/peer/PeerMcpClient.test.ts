@@ -219,6 +219,7 @@ it.effect("keeps the expiry the peer answers with, so a used link outlives its f
 it.effect("renews a missing peer session once and reuses its replacement", () =>
   Effect.gen(function* () {
     const sessionHeaders: Array<string | undefined> = [];
+    const seenHeaderKeys: Array<Array<string>> = [];
     const statuses = [200, 202, 404, 200, 202, 200, 200, 200];
     const outcomes: Array<string | null> = [];
     const expiries: Array<string> = [];
@@ -226,6 +227,7 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
       Effect.sync(() => {
         const index = sessionHeaders.length;
         sessionHeaders.push(request.headers["mcp-session-id"]);
+        seenHeaderKeys.push(Object.keys(request.headers).map((k) => k.toLowerCase()));
         const status = statuses[index];
         if (status === undefined) throw new Error("Unexpected retry");
         return HttpClientResponse.fromWeb(
@@ -323,6 +325,14 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
       "renewed",
       "renewed",
     ]);
+    // Outbound peer MCP traffic must emit t8gnull-* headers and never upstream t3-* headers.
+    expect(McpInvocationContext.MODE_LIMIT_HEADER).toBe("t8gnull-mode-limit");
+    expect(McpInvocationContext.LINK_EXPIRES_AT_HEADER).toBe("t8gnull-link-expires-at");
+    expect(McpInvocationContext.SENDER_THREAD_HEADER).toBe("t8gnull-sender-thread");
+    expect(McpInvocationContext.LINK_LABEL_HEADER).toBe("t8gnull-link-label");
+    expect(seenHeaderKeys[5]).toContain("t8gnull-mode-limit");
+    expect(seenHeaderKeys[5]).toContain("t8gnull-link-label");
+    expect(seenHeaderKeys.flat().filter((k) => k.startsWith("t3-"))).toEqual([]);
   }),
 );
 

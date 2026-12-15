@@ -171,7 +171,15 @@ export function validateMetadata(contract, strip, stubs) {
       ]);
       text(item.package, "allowedSourceOnlyExternalDeps.package");
       requireThat(!/[*\s]/.test(item.package), "wildcard forbidden in allowedSourceOnlyExternalDeps.package");
+      requireThat(
+        item.package !== "gsap" && !/^(?:nvidia|cudart)-/i.test(item.package),
+        "disallowed proprietary package in allowedSourceOnlyExternalDeps: " + item.package,
+      );
       text(item.license, "allowedSourceOnlyExternalDeps.license");
+      requireThat(
+        evaluateSpdxTier3(item.license).status !== "hard-tier3",
+        "Tier-3 license cannot be allowlisted in allowedSourceOnlyExternalDeps: " + item.license,
+      );
       text(item.reason, "allowedSourceOnlyExternalDeps.reason");
       strings(item.externalizedIn, "allowedSourceOnlyExternalDeps.externalizedIn", 1);
       item.externalizedIn.forEach((p) => localPath(p));
@@ -180,7 +188,13 @@ export function validateMetadata(contract, strip, stubs) {
     }
   }
   if (Object.hasOwn(strip, "allowedOAuthClientIds")) {
-    requireThat(Array.isArray(strip.allowedOAuthClientIds), "invalid allowedOAuthClientIds");
+    strings(strip.allowedOAuthClientIds, "allowedOAuthClientIds", 0);
+    for (const clientId of strip.allowedOAuthClientIds) {
+      requireThat(
+        !GROUP1_OAUTH_PATTERNS.some(({ pattern }) => pattern.test(clientId)),
+        "Group-1 upstream OAuth client ID cannot be allowlisted: " + clientId,
+      );
+    }
   }
   if (Object.hasOwn(strip, "overriddenNoopDependencies")) {
     record(strip.overriddenNoopDependencies, "overriddenNoopDependencies");
@@ -503,4 +517,321 @@ export function defaultColors(file, source, css) {
       .replace(/\[data-pdf-text-layer\]\s+\.pdf-find-match\s*\{[^}]*\}/g, blank);
   }
   return source;
+}
+
+const HARD_TIER3_TOKEN_PATTERNS = [
+  /^gpl(?:[-+.\d]|v\d|$)/i,
+  /^agpl(?:[-+.\d]|v\d|$)/i,
+  /^sspl(?:[-+.\d]|$)/i,
+  /^bsl-1\.1\b/i,
+  /^busl(?:[-+.\d]|$)/i,
+  /^fsl(?:[-+.\d]|$)/i,
+  /^cc-by-nc(?:[-+.\d]|$)/i,
+  /^polyform(?:[-+.\d]|$)/i,
+  /^unlicensed$/i,
+  /^elastic-2\.0$/i,
+  /^elv2$/i,
+  /^commons-clause$/i,
+];
+
+const HARD_TIER3_PHRASE_PATTERNS = [
+  /\bgnu\s+(?:general\s+public|affero)\b/i,
+  /\b(?:server\s+side\s+public\s+license|business\s+source\s+license|fair\s+source|commons\s+clause)\b/i,
+];
+
+const SOURCE_ONLY_EXCEPTION_PATTERNS = [
+  /^see\s+license\s+in\b/i,
+  /^(?:proprietary|commercial|noassertion)$/i,
+  /^licenseref-/i,
+];
+
+function classifySpdxClause(raw) {
+  const clause = raw.trim();
+  if (!clause) return { status: "ok", token: "" };
+  const withIdx = clause.search(/\s+WITH\s+/);
+  if (withIdx >= 0) {
+    const base = clause.slice(0, withIdx).trim();
+    const exc = clause.slice(withIdx).replace(/^\s+WITH\s+/, "").trim();
+    const excClass = classifySpdxClause(exc);
+    if (excClass.status === "hard-tier3") return excClass;
+    return classifySpdxClause(base);
+  }
+  if (HARD_TIER3_TOKEN_PATTERNS.some((re) => re.test(clause))) {
+    return { status: "hard-tier3", token: clause };
+  }
+  if (
+    !/\blesser\s+general\s+public\b/i.test(clause) &&
+    HARD_TIER3_PHRASE_PATTERNS.some((re) => re.test(clause))
+  ) {
+    return { status: "hard-tier3", token: clause };
+  }
+  if (SOURCE_ONLY_EXCEPTION_PATTERNS.some((re) => re.test(clause))) {
+    return { status: "source-only-exception", token: clause };
+  }
+  return { status: "ok", token: clause };
+}
+
+const SEVERITY_RANK = { ok: 0, "source-only-exception": 1, "hard-tier3": 2 };
+
+/**
+ * Recursive-descent SPDX license expression evaluator for Tier-3 enforcement.
+ * Honors `OR` (least restrictive branch), `AND` (most restrictive branch),
+ * `WITH` exceptions (e.g., `Commons-Clause`), and nested parentheses.
+ */
+export function evaluateSpdxTier3(expr) {
+  if (typeof expr !== "string" || !expr.trim()) return { status: "ok", token: "" };
+  const tokens = [];
+  let i = 0;
+  const s = expr.trim();
+  while (i < s.length) {
+    if (/\s/.test(s[i])) {
+      i++;
+      continue;
+    }
+    if (s[i] === "(" || s[i] === ")") {
+      tokens.push({ type: s[i], value: s[i] });
+      i++;
+      continue;
+    }
+    const rest = s.slice(i);
+    const opMatch = /^(AND|OR)(?=\s|\(|$)/.exec(rest);
+    if (opMatch) {
+      tokens.push({ type: opMatch[1], value: opMatch[1] });
+      i += opMatch[1].length;
+      continue;
+    }
+    let start = i;
+    while (i < s.length && s[i] !== "(" && s[i] !== ")") {
+      if (/\s/.test(s[i])) {
+        const afterWs = s.slice(i).replace(/^\s+/, "");
+        if (/^(?:AND|OR)(?=\s|\(|$)/.test(afterWs)) break;
+      }
+      i++;
+    }
+    const word = s.slice(start, i).trim();
+    if (word) tokens.push({ type: "CLAUSE", value: word });
+  }
+  if (tokens.length === 0) return { status: "ok", token: "" };
+
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const parsePrimary = () => {
+    const tok = peek();
+    if (!tok) return { status: "ok", token: "" };
+    if (tok.type === "(") {
+      pos++;
+      const inner = parseOr();
+      if (peek()?.type === ")") pos++;
+      return inner;
+    }
+    if (tok.type === "CLAUSE") {
+      pos++;
+      return classifySpdxClause(tok.value);
+    }
+    pos++;
+    return { status: "ok", token: "" };
+  };
+  const parseAnd = () => {
+    let acc = parsePrimary();
+    while (peek()?.type === "AND") {
+      pos++;
+      const rhs = parsePrimary();
+      if (SEVERITY_RANK[rhs.status] > SEVERITY_RANK[acc.status]) acc = rhs;
+    }
+    return acc;
+  };
+  const parseOr = () => {
+    let acc = parseAnd();
+    while (peek()?.type === "OR") {
+      pos++;
+      const rhs = parseAnd();
+      if (SEVERITY_RANK[rhs.status] < SEVERITY_RANK[acc.status]) acc = rhs;
+    }
+    return acc;
+  };
+  return parseOr();
+}
+
+function extractPackageLicense(pkg) {
+  if (typeof pkg.license === "string") return pkg.license;
+  if (pkg.license && typeof pkg.license === "object" && typeof pkg.license.type === "string") {
+    return pkg.license.type;
+  }
+  if (Array.isArray(pkg.licenses)) {
+    const parts = pkg.licenses
+      .map((item) => (typeof item === "string" ? item : item?.type))
+      .filter((v) => typeof v === "string" && v.trim());
+    if (parts.length > 0) return "(" + parts.join(" OR ") + ")";
+  }
+  return "";
+}
+
+/**
+ * Inspects installed `node_modules` package.json license fields, workspace package.json
+ * manifests, and local Cargo.toml manifests for Tier-3 licenses.
+ */
+export function auditInstalledPackageLicenses(repoRoot, strip, files = []) {
+  const violations = [];
+  const allowedSourceOnly = new Set(
+    (strip.allowedSourceOnlyExternalDeps ?? []).map((item) => item.package),
+  );
+  const inspected = new Set();
+
+  const inspectManifest = (pkgName, version, licenseExpr, relFile) => {
+    if (!licenseExpr) return;
+    const key = `${pkgName}@${version}`;
+    if (inspected.has(key)) return;
+    inspected.add(key);
+    const verdict = evaluateSpdxTier3(licenseExpr);
+    if (verdict.status === "hard-tier3") {
+      violations.push({
+        rule: "tier3-license",
+        file: relFile,
+        detail: `Disallowed Tier-3 license "${licenseExpr}" (token: ${verdict.token}) on ${key}`,
+      });
+    } else if (verdict.status === "source-only-exception" && !allowedSourceOnly.has(pkgName)) {
+      violations.push({
+        rule: "tier3-license",
+        file: relFile,
+        detail: `Unapproved non-OSI/custom license "${licenseExpr}" on ${key} (not listed in allowedSourceOnlyExternalDeps)`,
+      });
+    }
+  };
+
+  const inspectPackageDir = (dir) => {
+    const pkgPath = NodePath.join(dir, "package.json");
+    if (!NodeFS.existsSync(pkgPath)) return;
+    try {
+      const pkg = JSON.parse(NodeFS.readFileSync(pkgPath, "utf8"));
+      if (typeof pkg.name !== "string") return;
+      const licenseExpr = extractPackageLicense(pkg);
+      inspectManifest(
+        pkg.name,
+        String(pkg.version ?? "0.0.0"),
+        licenseExpr,
+        NodePath.relative(repoRoot, pkgPath),
+      );
+    } catch {
+      // Ignore malformed third-party fixture manifests inside nested node_modules.
+    }
+  };
+
+  const pnpmStore = NodePath.join(repoRoot, "node_modules", ".pnpm");
+  if (NodeFS.existsSync(pnpmStore)) {
+    for (const storeEntry of NodeFS.readdirSync(pnpmStore)) {
+      const nmDir = NodePath.join(pnpmStore, storeEntry, "node_modules");
+      if (!NodeFS.existsSync(nmDir)) continue;
+      for (const entry of NodeFS.readdirSync(nmDir)) {
+        if (entry.startsWith(".")) continue;
+        const full = NodePath.join(nmDir, entry);
+        if (entry.startsWith("@")) {
+          if (!NodeFS.statSync(full, { throwIfNoEntry: false })?.isDirectory()) continue;
+          for (const sub of NodeFS.readdirSync(full)) {
+            inspectPackageDir(NodePath.join(full, sub));
+          }
+        } else {
+          inspectPackageDir(full);
+        }
+      }
+    }
+  } else {
+    const topNm = NodePath.join(repoRoot, "node_modules");
+    if (NodeFS.existsSync(topNm)) {
+      for (const entry of NodeFS.readdirSync(topNm)) {
+        if (entry.startsWith(".")) continue;
+        const full = NodePath.join(topNm, entry);
+        if (entry.startsWith("@")) {
+          if (!NodeFS.statSync(full, { throwIfNoEntry: false })?.isDirectory()) continue;
+          for (const sub of NodeFS.readdirSync(full)) {
+            inspectPackageDir(NodePath.join(full, sub));
+          }
+        } else {
+          inspectPackageDir(full);
+        }
+      }
+    }
+  }
+
+  for (const rel of files) {
+    if (NodePath.basename(rel) === "package.json") {
+      try {
+        const pkg = JSON.parse(NodeFS.readFileSync(NodePath.join(repoRoot, rel), "utf8"));
+        const licenseExpr = extractPackageLicense(pkg);
+        inspectManifest(String(pkg.name ?? rel), String(pkg.version ?? "0.0.0"), licenseExpr, rel);
+      } catch {
+        // Handled by checkDependencies().
+      }
+    } else if (NodePath.basename(rel) === "Cargo.toml") {
+      const raw = NodeFS.readFileSync(NodePath.join(repoRoot, rel), "utf8");
+      const nameMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(raw);
+      const versionMatch = /^\s*version\s*=\s*"([^"]+)"/m.exec(raw);
+      const licMatch = /^\s*license\s*=\s*"([^"]+)"/m.exec(raw);
+      if (licMatch?.[1]) {
+        inspectManifest(
+          nameMatch?.[1] ?? rel,
+          versionMatch?.[1] ?? "0.0.0",
+          licMatch[1],
+          rel,
+        );
+      }
+    }
+  }
+
+  return { inspectedCount: inspected.size, violations };
+}
+
+const GROUP1_OAUTH_PATTERNS = [
+  {
+    pattern: /\b\d{10,14}-[a-z0-9]{20,40}\.apps\.googleusercontent\.com\b/i,
+    label: "Group-1 upstream Google OAuth client ID",
+  },
+  {
+    pattern: /\bGOCSPX-[A-Za-z0-9_-]{20,}\b/,
+    label: "Group-1 upstream Google OAuth client secret",
+  },
+  {
+    pattern: /\b(?:Iv1\.[0-9a-f]{16}|Ov23li[A-Za-z0-9]{14})\b/,
+    label: "Group-1 upstream GitHub OAuth/App client ID",
+  },
+  {
+    pattern: /\b(?:GitHubCopilotChat|vscode-chat)\//,
+    label: "Group-1 spoofed third-party client header",
+  },
+];
+
+const EMBEDDED_OAUTH_CLIENT_ID_PATTERNS = [
+  /\b((?:app_[A-Za-z0-9]{16,}|oaiapp_[A-Za-z0-9_-]{8,}|oauthapp_[A-Za-z0-9_-]{8,}))\b/g,
+  /(?:OAUTH_CLIENT_ID|client_id|clientId)\s*[:=]\s*["']([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})["']/gi,
+];
+
+/**
+ * Scans source text for Group-1 upstream OAuth client IDs (always blocked) and
+ * embedded third-party OAuth client IDs (allowed only when explicitly listed in
+ * `strip.allowedOAuthClientIds`).
+ */
+export function auditOAuthClientIds(source, allowedOAuthClientIds = []) {
+  const allowed = new Set(allowedOAuthClientIds);
+  const violations = [];
+  for (const { pattern, label } of GROUP1_OAUTH_PATTERNS) {
+    const match = pattern.exec(source);
+    if (match) {
+      violations.push({
+        rule: "legal-oauth-group1",
+        detail: `${label} found: ${match[0]}`,
+      });
+    }
+  }
+  for (const re of EMBEDDED_OAUTH_CLIENT_ID_PATTERNS) {
+    re.lastIndex = 0;
+    let match;
+    while ((match = re.exec(source)) !== null) {
+      const clientId = match[1];
+      if (!clientId || allowed.has(clientId)) continue;
+      violations.push({
+        rule: "legal-oauth-client-id",
+        detail: `Embedded OAuth client ID "${clientId}" is not allowlisted in strip-manifest.json allowedOAuthClientIds`,
+      });
+    }
+  }
+  return violations;
 }

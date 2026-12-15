@@ -126,14 +126,16 @@ const ALWAYS_DENIED_HOSTS = new Set([
   "::ffff:100.100.100.200",
 ]);
 
-function isDeniedResolvedIp(address: string | undefined | null): boolean {
+const IPV6_LINK_LOCAL_RE = /^fe[89ab][0-9a-f]:/i;
+
+export function isDeniedResolvedIp(address: string | undefined | null): boolean {
   const norm = normalizeHostCandidate(address);
   if (!norm) return true;
   if (ALWAYS_DENIED_HOSTS.has(norm)) return true;
   if (
     norm.startsWith("169.254.") ||
     norm.startsWith("::ffff:169.254.") ||
-    norm.startsWith("fe80:") ||
+    IPV6_LINK_LOCAL_RE.test(norm) ||
     norm === "::ffff:0.0.0.0"
   ) {
     return true;
@@ -242,7 +244,7 @@ export function getAllowedEgressHosts(env: NodeJS.ProcessEnv = process.env): Rea
     if (entry.startsWith("[") && entry.endsWith("]")) {
       entry = entry.slice(1, -1);
     }
-    if (!entry || ALWAYS_DENIED_HOSTS.has(entry)) continue;
+    if (!entry || isDeniedResolvedIp(entry)) continue;
     entries.push(entry);
   }
   return entries;
@@ -273,7 +275,7 @@ export function isAllowedEgressHost(
 ): boolean {
   if (isAllowedLoopbackHost(rawHost)) return true;
   const host = normalizeHostCandidate(rawHost);
-  if (!host || ALWAYS_DENIED_HOSTS.has(host)) return false;
+  if (!host || isDeniedResolvedIp(host)) return false;
   const allowed = getAllowedEgressHosts(env);
   if (allowed.length === 0) return false;
   for (const entry of allowed) {
@@ -373,12 +375,18 @@ function wrapCustomLookup(
         (origCb as (e: Error | null, a?: unknown, f?: number) => void)(err);
         return;
       }
+      const hostStr = String(hostname ?? "");
       if (Array.isArray(address)) {
         for (const entry of address) {
           const candidate =
             entry && typeof entry === "object"
               ? String((entry as { address?: unknown }).address ?? "")
               : String(entry ?? "");
+          const resolvedErr = validateResolvedAddress(layer, hostStr, candidate);
+          if (resolvedErr) {
+            (origCb as (e: Error) => void)(resolvedErr);
+            return;
+          }
           if (!isAllowedEgressHost(candidate)) {
             (origCb as (e: Error) => void)(
               recordBlock(layer, candidate, "custom lookup resolved non-loopback address"),
@@ -386,15 +394,23 @@ function wrapCustomLookup(
             return;
           }
         }
-      } else if (!isAllowedEgressHost(String(address ?? ""))) {
-        (origCb as (e: Error) => void)(
-          recordBlock(
-            layer,
-            String(address ?? "<empty>"),
-            "custom lookup resolved non-loopback address",
-          ),
-        );
-        return;
+      } else {
+        const candidate = String(address ?? "");
+        const resolvedErr = validateResolvedAddress(layer, hostStr, candidate);
+        if (resolvedErr) {
+          (origCb as (e: Error) => void)(resolvedErr);
+          return;
+        }
+        if (!isAllowedEgressHost(candidate)) {
+          (origCb as (e: Error) => void)(
+            recordBlock(
+              layer,
+              String(address ?? "<empty>"),
+              "custom lookup resolved non-loopback address",
+            ),
+          );
+          return;
+        }
       }
       (origCb as (e: Error | null, a?: unknown, f?: number) => void)(null, address, family);
     };
@@ -967,14 +983,17 @@ class EgressBlockedError extends Error{constructor(layer,target,reason){super("t
 const V4=/^127\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$/,V4M=/^::ffff:127\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$/;
 const TRUTHY=new Set(["1","true","yes","on"]);
 const DENIED=new Set(["0.0.0.0","::","169.254.169.254","169.254.170.2","100.100.100.200","fd00:ec2::254","::ffff:169.254.169.254","::ffff:169.254.170.2","::ffff:100.100.100.200"]);
+const LL6=/^fe[89ab][0-9a-f]:/i;
+const deniedIp=(a)=>{const n=String(a||"").trim().toLowerCase().replace(/^\\[|\\]$/g,"");return !n||DENIED.has(n)||n==="::ffff:0.0.0.0"||n.startsWith("169.254.")||n.startsWith("::ffff:169.254.")||LL6.test(n);};
 const okOct=(m)=>{for(let i=1;i<=3;i++){const p=m[i];if(p.length>1&&p.startsWith("0"))return false;const v=Number(p);if(!Number.isInteger(v)||v<0||v>255)return false;}return true;};
 const okLoop=(raw)=>{if(raw==null)return false;let h=String(raw).trim().toLowerCase();if(!h)return false;if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);if(h==="localhost"||h==="127.0.0.1"||h==="::1")return true;const m4=h.match(V4);if(m4&&okOct(m4))return h!=="127.0.0.0";const mm=h.match(V4M);if(mm&&okOct(mm))return !h.endsWith("127.0.0.0");return false;};
-const okHost=(raw)=>{if(okLoop(raw))return true;let h=raw==null?"":String(raw).trim().toLowerCase();if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);if(!h||DENIED.has(h))return false;const st=(process.env.T8GNULL_STRICT_EGRESS||"").trim().toLowerCase();if(TRUTHY.has(st))return false;const al=process.env.T8GNULL_ALLOWED_EGRESS_HOSTS;if(!al)return false;for(const p of al.split(",")){let e=p.trim().toLowerCase();if(!e||e==="*"||e===".")continue;if(e.startsWith("*."))e=e.slice(1);if(e.includes("*")||e.includes("/")||e.includes("://"))continue;if(e.startsWith("[")&&e.endsWith("]"))e=e.slice(1,-1);if(!e||DENIED.has(e))continue;if(e.startsWith(".")){const b=e.slice(1);if(h===b||h.endsWith(e))return true;}else if(h===e){return true;}}return false;};
+const okHost=(raw)=>{if(okLoop(raw))return true;let h=raw==null?"":String(raw).trim().toLowerCase();if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);if(!h||deniedIp(h))return false;const st=(process.env.T8GNULL_STRICT_EGRESS||"").trim().toLowerCase();if(TRUTHY.has(st))return false;const al=process.env.T8GNULL_ALLOWED_EGRESS_HOSTS;if(!al)return false;for(const p of al.split(",")){let e=p.trim().toLowerCase();if(!e||e==="*"||e===".")continue;if(e.startsWith("*."))e=e.slice(1);if(e.includes("*")||e.includes("/")||e.includes("://"))continue;if(e.startsWith("[")&&e.endsWith("]"))e=e.slice(1,-1);if(!e||deniedIp(e))continue;if(e.startsWith(".")){const b=e.slice(1);if(h===b||h.endsWith(e))return true;}else if(h===e){return true;}}return false;};
+const chkResolved=(l,h,ip)=>{if(deniedIp(ip))return new EgressBlockedError(l,String(h)+"->"+String(ip),"DNS resolution returned denied/IMDS IP address");if(okLoop(h)&&!okLoop(ip))return new EgressBlockedError(l,String(h)+"->"+String(ip),"loopback hostname resolved to non-loopback IP address");return null;};
 const okUrl=(u)=>{try{const p=u instanceof URL?u:new URL(u);if(p.protocol==="data:"||p.protocol==="blob:"||p.protocol==="file:")return true;if(p.protocol!=="http:"&&p.protocol!=="https:"&&p.protocol!=="ws:"&&p.protocol!=="wss:")return false;return okHost(p.hostname);}catch{return false;}};
 const chkHost=(l,h)=>{if(!okHost(h))throw new EgressBlockedError(l,String(h??"<empty>"),"non-loopback host denied");};
 const chkUrl=(l,u)=>{if(!okUrl(u))throw new EgressBlockedError(l,String(u),"non-loopback URL denied");};
 const isPipe=(s)=>{const tr=s.trim();if(!tr)return false;const n=Number(tr);return Number.isNaN(n)||n<0;};
-const wrapLookup=(l,fn)=>function(h,...r){const i=r.length-1,cb=r[i];if(typeof cb!=="function")return fn.call(this,h,...r);const nr=[...r];nr[i]=(err,addr,fam)=>{if(err)return cb(err);if(Array.isArray(addr)){for(const x of addr){const c=x&&typeof x==="object"?String(x.address??""):String(x??"");if(!okHost(c))return cb(new EgressBlockedError(l,c,"custom lookup resolved non-loopback address"));}}else if(!okHost(addr)){return cb(new EgressBlockedError(l,String(addr??"<empty>"),"custom lookup resolved non-loopback address"));}cb(null,addr,fam);};return fn.call(this,h,...nr);};
+const wrapLookup=(l,fn)=>function(h,...r){const i=r.length-1,cb=r[i];if(typeof cb!=="function")return fn.call(this,h,...r);const nr=[...r];nr[i]=(err,addr,fam)=>{if(err)return cb(err);if(Array.isArray(addr)){for(const x of addr){const c=x&&typeof x==="object"?String(x.address??""):String(x??"");const re=chkResolved(l,h,c);if(re)return cb(re);if(!okHost(c))return cb(new EgressBlockedError(l,c,"custom lookup resolved non-loopback address"));}}else{const c=String(addr??"");const re=chkResolved(l,h,c);if(re)return cb(re);if(!okHost(c))return cb(new EgressBlockedError(l,String(addr??"<empty>"),"custom lookup resolved non-loopback address"));}cb(null,addr,fam);};return fn.call(this,h,...nr);};
 const sanOpt=(l,o)=>o&&typeof o==="object"&&typeof o.lookup==="function"?{...o,lookup:wrapLookup(l,o.lookup)}:o;
 const oNet=net.Socket.prototype.connect;
 net.Socket.prototype.connect=function(...args){const eff=Array.isArray(args[0])?args[0]:args;const f=eff[0];if(typeof f==="string"){if(isPipe(f))return oNet.apply(this,args);chkHost("net.Socket.connect",typeof eff[1]==="string"?eff[1]:"localhost");}else if(typeof f==="number"){chkHost("net.Socket.connect",typeof eff[1]==="string"?eff[1]:"localhost");}else if(f&&typeof f==="object"){if(typeof f.path==="string"&&f.port===undefined&&f.host===undefined)return oNet.apply(this,args);chkHost("net.Socket.connect",typeof f.host==="string"?f.host:typeof f.servername==="string"?f.servername:"localhost");}else{chkHost("net.Socket.connect",undefined);}if(Array.isArray(args[0])){const oi=args[0],sf=sanOpt("net.Socket.connect",oi[0]);if(sf!==oi[0]){const inn=[...oi];inn[0]=sf;for(const s of Object.getOwnPropertySymbols(oi))inn[s]=oi[s];const na=[...args];na[0]=inn;return oNet.apply(this,na);}}else{const sf=sanOpt("net.Socket.connect",args[0]);if(sf!==args[0]){const na=[...args];na[0]=sf;return oNet.apply(this,na);}}return oNet.apply(this,args);};
@@ -996,10 +1015,9 @@ dgram.Socket.prototype.connect=function(port,addr,cb){chkHost("dgram.Socket.conn
 dgram.Socket.prototype.addMembership=function(m){throw new EgressBlockedError("dgram.Socket.addMembership",String(m??""),"multicast group membership denied");};
 dgram.Socket.prototype.addSourceSpecificMembership=function(s,g){throw new EgressBlockedError("dgram.Socket.addSourceSpecificMembership",String(s??"")+"->"+String(g??""),"source-specific multicast membership denied");};
 const oLookup=dns.lookup;
-const deniedIp=(a)=>{const n=String(a||"").trim().toLowerCase().replace(/^\\[|\\]$/g,"");return !n||n==="0.0.0.0"||n==="::"||n==="::ffff:0.0.0.0"||n==="169.254.169.254"||n==="169.254.170.2"||n==="100.100.100.200"||n==="fd00:ec2::254"||n.startsWith("169.254.")||n.startsWith("::ffff:169.254.")||n.startsWith("fe80:");};
-dns.lookup=function(h,...r){if(!okHost(h)){const e=new EgressBlockedError("dns.lookup",h,"non-loopback DNS lookup denied");const cb=r[r.length-1];if(typeof cb==="function"){queueMicrotask(()=>cb(e));return;}throw e;}const ci=r.length-1;const cb=r[ci];if(typeof cb!=="function")return oLookup.call(dns,h,...r);const nr=[...r];nr[ci]=function(err,addr,fam){if(err)return cb(err,addr,fam);if(Array.isArray(addr)){for(const x of addr){const ip=typeof x==="string"?x:String(x&&x.address||"");if(deniedIp(ip))return cb(new EgressBlockedError("dns.lookup",h+"->"+ip,"DNS resolution returned denied/IMDS IP address"));}}else if(typeof addr==="string"&&deniedIp(addr)){return cb(new EgressBlockedError("dns.lookup",h+"->"+addr,"DNS resolution returned denied/IMDS IP address"));}return cb(null,addr,fam);};return oLookup.call(dns,h,...nr);};
+dns.lookup=function(h,...r){if(!okHost(h)){const e=new EgressBlockedError("dns.lookup",h,"non-loopback DNS lookup denied");const cb=r[r.length-1];if(typeof cb==="function"){queueMicrotask(()=>cb(e));return;}throw e;}const ci=r.length-1;const cb=r[ci];if(typeof cb!=="function")return oLookup.call(dns,h,...r);const nr=[...r];nr[ci]=function(err,addr,fam){if(err)return cb(err,addr,fam);if(Array.isArray(addr)){for(const x of addr){const ip=typeof x==="string"?x:String(x&&x.address||"");const be=chkResolved("dns.lookup",h,ip);if(be)return cb(be);}}else if(typeof addr==="string"){const be=chkResolved("dns.lookup",h,addr);if(be)return cb(be);}return cb(null,addr,fam);};return oLookup.call(dns,h,...nr);};
 const oPLookup=dns.promises.lookup;
-dns.promises.lookup=async function(h,...r){if(!okHost(h))throw new EgressBlockedError("dns.promises.lookup",h,"non-loopback DNS promise lookup denied");const res=await oPLookup.call(dns.promises,h,...r);if(Array.isArray(res)){for(const x of res){const ip=String(x&&x.address||"");if(deniedIp(ip))throw new EgressBlockedError("dns.promises.lookup",h+"->"+ip,"DNS resolution returned denied/IMDS IP address");}}else if(res&&typeof res==="object"&&"address" in res){const ip=String(res.address||"");if(deniedIp(ip))throw new EgressBlockedError("dns.promises.lookup",h+"->"+ip,"DNS resolution returned denied/IMDS IP address");}return res;};
+dns.promises.lookup=async function(h,...r){if(!okHost(h))throw new EgressBlockedError("dns.promises.lookup",h,"non-loopback DNS promise lookup denied");const res=await oPLookup.call(dns.promises,h,...r);if(Array.isArray(res)){for(const x of res){const ip=String(x&&x.address||"");const be=chkResolved("dns.promises.lookup",h,ip);if(be)throw be;}}else if(res&&typeof res==="object"&&"address" in res){const ip=String(res.address||"");const be=chkResolved("dns.promises.lookup",h,ip);if(be)throw be;}return res;};
 const oLS=dns.lookupService;
 dns.lookupService=function(a,p,cb){if(!okHost(a)){const e=new EgressBlockedError("dns.lookupService",a,"non-loopback reverse DNS lookupService denied");if(typeof cb==="function"){queueMicrotask(()=>cb(e));return;}throw e;}return oLS.call(dns,a,p,cb);};
 const oPLS=dns.promises.lookupService;

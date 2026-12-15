@@ -95,6 +95,10 @@ const USER_FACING_BRAND_LEAKAGE_PATTERNS: ReadonlyArray<PatternSpec> = [
     pattern: /["'`][^"'`\n]*(?:\.t3code\b|\/t3code\/|t3code-backend-recovery|t3code-certificate-approvals\.json|t3code-cookie-import-|t3code-app-|\/tmp\/t3code-)[^"'`\n]*["'`]|(?:NodePath|path)\.join\([^)\n]*["'`]t3code["'`]/,
     label: "Upstream dotdir or host path leak (t3code)",
   },
+  {
+    pattern: /(?<![A-Za-z0-9-])(?:t3-mode-limit|t3-link-|t3-sender-|T3-Mode-Limit)/,
+    label: "Upstream wire header or error string (t3-*)",
+  },
 ];
 
 const PINNED_WASM_BLOBS: ReadonlyArray<{
@@ -115,7 +119,14 @@ const PINNED_WASM_BLOBS: ReadonlyArray<{
 ];
 
 type Action = { path: string; url: string };
-const { inspectRepository, checkLock, maskActions, defaultColors } = NodeModule.createRequire(import.meta.url)("./audit-repository.mjs");
+const {
+  inspectRepository,
+  checkLock,
+  maskActions,
+  defaultColors,
+  auditInstalledPackageLicenses,
+  auditOAuthClientIds,
+} = NodeModule.createRequire(import.meta.url)("./audit-repository.mjs");
 const { strip, files, stubs } = inspectRepository() as {
   strip: {
     bannedDependencies: { js: string[] };
@@ -123,6 +134,8 @@ const { strip, files, stubs } = inspectRepository() as {
     devOnlyLockfileAllowlist: string[];
     explicitNetworkActions: Action[];
     allowedVendorDirs?: string[];
+    allowedSourceOnlyExternalDeps?: Array<{ package: string; license: string }>;
+    allowedOAuthClientIds?: string[];
     pinnedBinaryDigests?: Record<string, string>;
     requiredDistNotices?: string[];
   };
@@ -173,7 +186,22 @@ function checkDependencies(): void {
     if (doc.errors.length) throw new Error("Invalid pnpm-lock.yaml");
     runtime += checkLock(doc.toJS(), banned, development, doc === docs.at(-1) ? projects : ["."]);
   }
-  console.log("Inspected " + manifests.length + " package manifests and " + runtime + " runtime resolutions.");
+  const licenseAudit = auditInstalledPackageLicenses(REPO_ROOT, strip, files) as {
+    inspectedCount: number;
+    violations: Array<{ rule: string; file: string; detail: string }>;
+  };
+  for (const violation of licenseAudit.violations) {
+    findings.push(violation);
+  }
+  console.log(
+    "Inspected " +
+      manifests.length +
+      " package manifests, " +
+      runtime +
+      " runtime resolutions, and " +
+      licenseAudit.inspectedCount +
+      " installed package licenses.",
+  );
 }
 
 const controls = /[\u202A-\u202E\u2066-\u2069\u061C\u200E\u200F\u{E0000}-\u{E007F}]/u;
@@ -558,11 +586,19 @@ function auditLegalAndProvenanceGates(): void {
     }
   }
 
-  // 4. Zero inline base64 sourcemaps, leaked-source markers, or spoofed client headers in tracked sources
+  // 4. Zero inline base64 sourcemaps, leaked-source markers, spoofed headers, or unapproved OAuth client IDs in tracked sources
   const LEAKED_OR_SPOOFED_RE =
     /sourceMappingURL=data:|anthropic\.slack\.com|\.slack\.com\/archives\/|CLAUDE_CODE_DISABLE_MOUSE|CLAUDE_CODE_ACCESSIBILITY|GitHubCopilotChat\//;
+  const allowedOAuthClientIds = strip.allowedOAuthClientIds ?? [];
   for (const file of files) {
-    if (file === "scripts/audit-privacy.ts" || file === "scripts/sync-upstream.ts") continue;
+    if (
+      file === "scripts/audit-privacy.ts" ||
+      file === "scripts/audit-repository.mjs" ||
+      file === "scripts/audit-repository.test.mjs" ||
+      file === "scripts/sync-upstream.ts"
+    ) {
+      continue;
+    }
     if (!/\.(?:[cm]?[jt]sx?|css|html?|json|md|txt|sh|mjs|cjs|rs|zig)$/i.test(file)) continue;
     const raw = textFile(file);
     const match = LEAKED_OR_SPOOFED_RE.exec(raw);
@@ -572,6 +608,19 @@ function auditLegalAndProvenanceGates(): void {
         file,
         detail: `Disallowed provenance/spoofed marker found: ${match[0]}`,
       });
+    }
+    if (!fixture.test(file) && file !== "strip-manifest.json" && file !== "THIRD_PARTY_LICENSES.txt") {
+      const oauthViolations = auditOAuthClientIds(raw, allowedOAuthClientIds) as Array<{
+        rule: string;
+        detail: string;
+      }>;
+      for (const violation of oauthViolations) {
+        findings.push({
+          rule: violation.rule,
+          file,
+          detail: violation.detail,
+        });
+      }
     }
   }
 

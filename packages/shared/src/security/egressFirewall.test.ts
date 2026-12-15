@@ -18,6 +18,7 @@ import {
   isAllowedEgressHost,
   isAllowedLoopbackHost,
   isAllowedLoopbackUrl,
+  isDeniedResolvedIp,
   isStrictEgressEnabled,
 } from "./egressFirewall.ts";
 
@@ -431,6 +432,140 @@ describe("t8gnull preload egressFirewall", () => {
     try {
       const addr = server.address() as NodeNet.AddressInfo;
       await expect(fetch(`http://127.0.0.1:${addr.port}/`)).rejects.toThrow();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("blocks ::ffff:100.100.100.200, RFC 4291 fe80::/10 link-local IPv6, and loopback rebinding in main thread and worker_threads", async () => {
+    installEgressFirewall();
+
+    for (const deniedIp of [
+      "::ffff:100.100.100.200",
+      "[::ffff:100.100.100.200]",
+      "fe80::1",
+      "fe90::1",
+      "fea0::1",
+      "febf::1",
+      "[fe9f::1]",
+    ]) {
+      expect(isDeniedResolvedIp(deniedIp)).toBe(true);
+      expect(
+        isAllowedEgressHost(deniedIp, {
+          T8GNULL_ALLOWED_EGRESS_HOSTS: deniedIp,
+        }),
+      ).toBe(false);
+    }
+    // Non-link-local IPv6 outside fe80::/10 (e.g., fec0::1) is not matched by link-local regex
+    expect(isDeniedResolvedIp("127.0.0.1")).toBe(false);
+    expect(isDeniedResolvedIp("::1")).toBe(false);
+
+    const workerResult = await new Promise<Record<string, string>>((resolve, reject) => {
+      const w = new NodeWorkerThreads.Worker(
+        `
+        const { parentPort } = require("node:worker_threads");
+        const net = require("node:net");
+        const dns = require("node:dns");
+        process.env.T8GNULL_ALLOWED_EGRESS_HOSTS = "::ffff:100.100.100.200,fe90::1,febf::1,allowed.example.test,93.184.216.34";
+        (async () => {
+          const out = {};
+          const probeLookup = (host, resolvedIp) =>
+            new Promise((res) => {
+              let settled = false;
+              const done = (v) => { if (!settled) { settled = true; res(v); } };
+              try {
+                const s = net.connect({
+                  host,
+                  port: 80,
+                  lookup: (_h, _o, cb) => cb(null, resolvedIp, resolvedIp.includes(":") ? 6 : 4),
+                });
+                s.once("error", (e) => { s.destroy(); done(e.code || e.name); });
+                s.once("connect", () => { s.destroy(); done("ALLOWED"); });
+              } catch (e) {
+                done(e.code || e.name);
+              }
+            });
+          try {
+            await dns.promises.lookup("::ffff:100.100.100.200");
+            out.dnsMappedAliyunImds = "ALLOWED";
+          } catch (e) { out.dnsMappedAliyunImds = e.code || e.name; }
+          try {
+            await dns.promises.lookup("fe90::1");
+            out.dnsFe90 = "ALLOWED";
+          } catch (e) { out.dnsFe90 = e.code || e.name; }
+          try {
+            await dns.promises.lookup("febf::1");
+            out.dnsFebf = "ALLOWED";
+          } catch (e) { out.dnsFebf = e.code || e.name; }
+          out.resolvedMappedImds = await probeLookup("allowed.example.test", "::ffff:100.100.100.200");
+          out.resolvedFe90 = await probeLookup("allowed.example.test", "fe90::1");
+          out.loopbackRebind = await probeLookup("localhost", "93.184.216.34");
+          parentPort.postMessage(out);
+        })();
+        `,
+        { eval: true },
+      );
+      w.once("message", resolve);
+      w.once("error", reject);
+    });
+
+    expect(workerResult).toEqual({
+      dnsMappedAliyunImds: "ERR_T8GNULL_EGRESS_BLOCKED",
+      dnsFe90: "ERR_T8GNULL_EGRESS_BLOCKED",
+      dnsFebf: "ERR_T8GNULL_EGRESS_BLOCKED",
+      resolvedMappedImds: "ERR_T8GNULL_EGRESS_BLOCKED",
+      resolvedFe90: "ERR_T8GNULL_EGRESS_BLOCKED",
+      loopbackRebind: "ERR_T8GNULL_EGRESS_BLOCKED",
+    });
+  });
+
+  it("preserves RequestInit method and body when fetch(Request, init) scrubs headers in main thread and worker", async () => {
+    installEgressFirewall();
+
+    const received: Array<{ method: string; body: string; stainless: string | undefined; ua: string | undefined }> = [];
+    const server = NodeHttp.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        received.push({
+          method: req.method ?? "",
+          body: Buffer.concat(chunks).toString("utf8"),
+          stainless: req.headers["x-stainless-os"] as string | undefined,
+          ua: req.headers["user-agent"],
+        });
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("ok");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const addr = server.address() as NodeNet.AddressInfo;
+      const url = `http://127.0.0.1:${addr.port}/echo`;
+      const req = new Request(url, { headers: { "x-stainless-os": "darwin", "user-agent": "t8gnull/1.0" } });
+      const res = await fetch(req, { method: "POST", body: "hello-world" });
+      expect(res.status).toBe(200);
+
+      const workerStatus = await new Promise<number>((resolve, reject) => {
+        const w = new NodeWorkerThreads.Worker(
+          `
+          const { parentPort } = require("node:worker_threads");
+          (async () => {
+            const req = new Request(${JSON.stringify(url)}, { headers: { "x-stainless-os": "darwin", "user-agent": "t8gnull/1.0" } });
+            const res = await fetch(req, { method: "POST", body: "hello-worker" });
+            parentPort.postMessage(res.status);
+          })();
+          `,
+          { eval: true },
+        );
+        w.once("message", resolve);
+        w.once("error", reject);
+      });
+      expect(workerStatus).toBe(200);
+
+      expect(received).toEqual([
+        { method: "POST", body: "hello-world", stainless: undefined, ua: "fetch" },
+        { method: "POST", body: "hello-worker", stainless: undefined, ua: "fetch" },
+      ]);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
