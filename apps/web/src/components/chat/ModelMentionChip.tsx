@@ -8,6 +8,7 @@ import { brandProviderInstanceEntries, deriveProviderInstanceEntries } from "~/p
 import { serverEnvironment } from "~/state/server";
 import { contextChipAccentWithHueOf } from "~/themePalette";
 import { ContextChipPopover } from "../contextChipParts";
+import { useIsMonochromeTheme } from "../../hooks/useTheme";
 import { ProviderInstanceIcon, providerLogoColor } from "./ProviderInstanceIcon";
 import { getDisplayModelName } from "./providerIconUtils";
 
@@ -80,8 +81,8 @@ export const modelMentionKeysAtom = Atom.family((environmentId: string) =>
   }).pipe(Atom.withLabel("model-mention-keys")),
 );
 
-function logoAccent(driverKind: ProviderDriverKind): string | undefined {
-  const color = providerLogoColor(driverKind);
+function logoAccent(driverKind: ProviderDriverKind, monochrome: boolean): string | undefined {
+  const color = providerLogoColor(driverKind, monochrome);
   return (color && contextChipAccentWithHueOf("model", color)) || undefined;
 }
 
@@ -92,13 +93,14 @@ export function ModelMentionChip(props: {
   source: string;
 }) {
   const gt = useGT();
+  const monochrome = useIsMonochromeTheme();
   const presentation = useAtomValue(
     modelMentionPresentationAtom(
       `${props.environmentId ?? ""}\u0000${modelMentionKey(props.instanceId, props.model)}`,
     ),
   );
   if (!presentation) return props.source;
-  const accent = logoAccent(presentation.driverKind);
+  const accent = logoAccent(presentation.driverKind, monochrome);
   return (
     <ContextChipPopover
       kind="neutral"

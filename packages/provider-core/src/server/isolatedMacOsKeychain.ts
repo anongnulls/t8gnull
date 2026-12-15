@@ -330,6 +330,23 @@ function runSecurityCommand(
   });
 }
 
+function isDefinitiveKeychainAuthOrCorruptError(
+  status: number | null,
+  stderr: string | null | undefined,
+): boolean {
+  // Only wipe on definitive auth/corrupt errors (51/-25293, 49/-25295, 50/-25294);
+  // never wipe on transient errors like 36/-25308 (errSecInteractionNotAllowed) or lock contention.
+  if (status === 51 || status === 49 || status === 50) {
+    return true;
+  }
+  if (!stderr) return false;
+  return (
+    /-25293\b|-25294\b|-25295\b/i.test(stderr) ||
+    /errSecAuthFailed|errSecInvalidKeychain|errSecNoSuchKeychain/i.test(stderr) ||
+    /passphrase you entered is not correct|not a valid keychain file/i.test(stderr)
+  );
+}
+
 function unlockAndConfigureKeychain(
   securityBin: string,
   canonicalHome: string,
@@ -368,7 +385,9 @@ function unlockAndConfigureKeychain(
     return "transient_error";
   }
   if (unlockResult.status !== 0) {
-    return "auth_or_corrupt";
+    return isDefinitiveKeychainAuthOrCorruptError(unlockResult.status, unlockResult.stderr)
+      ? "auth_or_corrupt"
+      : "transient_error";
   }
 
   if (!skipConfigure) {

@@ -198,4 +198,55 @@ describe("isolatedMacOsKeychain", () => {
       }
     },
   );
+
+  it.skipIf(HostProcess.Platform.defaultValue() !== "darwin")(
+    "never wipes isolated keychain on transient unlock errors (e.g. exit 36 errSecInteractionNotAllowed) and only recreates on auth/corrupt errors",
+    () => {
+      resetIsolatedMacOsKeychainCache();
+      const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "isolated-kc-transient-"));
+      try {
+        expect(ensureIsolatedMacOsKeychainSync(tmp, { platform: "darwin" })).toBe(true);
+        const canonicalHome = NodeFS.realpathSync(tmp);
+        const paths = resolveIsolatedMacOsKeychainPaths(canonicalHome);
+        const passBefore = NodeFS.readFileSync(paths.passFilePath, "utf8");
+        const dbBefore = NodeFS.readFileSync(paths.keychainPath);
+
+        const fakeTransientSec = NodePath.join(tmp, "fake-security-transient.sh");
+        NodeFS.writeFileSync(
+          fakeTransientSec,
+          '#!/bin/sh\necho "security: SecKeychainUnlock: User interaction is not allowed. (-25308)" >&2\nexit 36\n',
+          { mode: 0o700 },
+        );
+
+        invalidateIsolatedMacOsKeychainCache(tmp);
+        expect(
+          ensureIsolatedMacOsKeychainSync(tmp, {
+            platform: "darwin",
+            forceUnlock: true,
+            securityBinary: fakeTransientSec,
+          }),
+        ).toBe(false);
+
+        // Transient error MUST preserve both the existing keychain DB and passfile untouched.
+        expect(NodeFS.existsSync(paths.keychainPath)).toBe(true);
+        expect(NodeFS.existsSync(paths.passFilePath)).toBe(true);
+        expect(NodeFS.readFileSync(paths.passFilePath, "utf8")).toBe(passBefore);
+        expect(NodeFS.readFileSync(paths.keychainPath).equals(dbBefore)).toBe(true);
+
+        // Corrupting the keychain file causes real `/usr/bin/security` to return exit 49 (-25295),
+        // which MUST recreate a clean isolated keychain with a fresh passfile.
+        NodeFS.writeFileSync(paths.keychainPath, Buffer.from("corrupt-keychain-bytes"));
+        invalidateIsolatedMacOsKeychainCache(tmp);
+        expect(
+          ensureIsolatedMacOsKeychainSync(tmp, {
+            platform: "darwin",
+            forceUnlock: true,
+          }),
+        ).toBe(true);
+        expect(NodeFS.readFileSync(paths.passFilePath, "utf8")).not.toBe(passBefore);
+      } finally {
+        NodeFS.rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
 });

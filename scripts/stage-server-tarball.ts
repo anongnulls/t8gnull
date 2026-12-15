@@ -260,7 +260,13 @@ const stageServerTarball = Effect.fn("stageServerTarball")(function* (input: {
     });
   }
 
-  const requiredDocs = ["LICENSE", "THIRD_PARTY_LICENSES.txt", "PRIVACY_AUDIT.md", "SECURITY.md"];
+  const requiredDocs = [
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_LICENSES.txt",
+    "PRIVACY_AUDIT.md",
+    "SECURITY.md",
+  ];
   for (const doc of requiredDocs) {
     if (!(yield* fs.exists(path.join(repoRoot, doc)))) {
       return yield* new StageServerTarballError({
@@ -485,7 +491,7 @@ const stageServerTarball = Effect.fn("stageServerTarball")(function* (input: {
       version: serverPackageJson.version,
       private: true,
       type: "module",
-      license: serverPackageJson.license,
+      license: "MIT AND OFL-1.1 AND CC-BY-4.0",
       repository: serverPackageJson.repository,
       bin: {
         t8gnull: "./bin/t8gnull",

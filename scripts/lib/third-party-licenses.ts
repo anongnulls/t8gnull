@@ -77,10 +77,12 @@ interface CustomNoticeConfigEntry {
 }
 
 interface PackageNoticeOverrideConfigEntry {
+  readonly excludeNoticeFiles?: ReadonlyArray<string>;
   readonly generatedNotices?: ReadonlyArray<GeneratedNoticeConfigEntry>;
   readonly license?: string;
   readonly name?: string;
   readonly noticeFile?: string;
+  readonly noticePreamble?: string;
   readonly repositoryUrl?: string;
   readonly sourceUrl?: string;
   readonly version?: string;
@@ -263,6 +265,8 @@ function decodePackageOverrides(value: unknown): ReadonlyArray<PackageNoticeOver
     const version = readOptionalString(entry, "version", context);
     const license = readOptionalString(entry, "license", context);
     const noticeFile = readOptionalString(entry, "noticeFile", context);
+    const excludeNoticeFiles = readOptionalStringArray(entry, "excludeNoticeFiles", context);
+    const noticePreamble = readOptionalString(entry, "noticePreamble", context);
     const generatedNotice =
       entry.generatedNotice === undefined
         ? undefined
@@ -284,7 +288,9 @@ function decodePackageOverrides(value: unknown): ReadonlyArray<PackageNoticeOver
       ...(repositoryUrl !== undefined ? { repositoryUrl } : {}),
       ...(version !== undefined ? { version } : {}),
       ...(license !== undefined ? { license } : {}),
+      ...(excludeNoticeFiles !== undefined ? { excludeNoticeFiles } : {}),
       ...(noticeFile !== undefined ? { noticeFile } : {}),
+      ...(noticePreamble !== undefined ? { noticePreamble } : {}),
       ...(generatedNotice !== undefined ? { generatedNotices: [generatedNotice] } : {}),
       ...(generatedNotices !== undefined ? { generatedNotices } : {}),
       ...(sourceUrl !== undefined ? { sourceUrl } : {}),
@@ -726,12 +732,19 @@ function packageSourceUrl(packageJson: PackageJson): string | null {
   return normalizeRepositoryUrl(packageJson.repository);
 }
 
-async function readPackageNoticeText(packageRoot: string): Promise<string | null> {
+async function readPackageNoticeText(
+  packageRoot: string,
+  excludeNoticeFiles?: ReadonlyArray<string>,
+): Promise<string | null> {
+  const excluded = new Set(
+    (excludeNoticeFiles ?? []).map((file) => file.replaceAll("\\", "/").toLowerCase()),
+  );
+  const isExcluded = (relPath: string) => excluded.has(relPath.replaceAll("\\", "/").toLowerCase());
   const noticeFiles: string[] = [];
   const rootEntries = await NodeFSP.readdir(packageRoot, { withFileTypes: true });
   noticeFiles.push(
     ...rootEntries
-      .filter((entry) => entry.isFile() && isNoticeTextFile(entry.name))
+      .filter((entry) => entry.isFile() && isNoticeTextFile(entry.name) && !isExcluded(entry.name))
       .map((entry) => entry.name),
   );
 
@@ -745,6 +758,7 @@ async function readPackageNoticeText(packageRoot: string): Promise<string | null
         const relativePath = NodePath.join(directory, entry.name);
         if (
           entry.isFile() &&
+          !isExcluded(relativePath) &&
           (isNoticeTextFile(entry.name) ||
             (isLicenseDirectory &&
               NOTICE_TEXT_EXTENSIONS.has(NodePath.extname(entry.name).toLowerCase())))
@@ -865,14 +879,21 @@ async function packageEntry(
   }
 
   const repositoryKey = repositoryNoticeKey(collected.packageJson, license);
-  const noticeText = override?.generatedNotices
+  const rawNoticeText = override?.generatedNotices
     ? await generatedNoticeText(override.generatedNotices, configDirectory)
     : override?.noticeFile
       ? (
           await NodeFSP.readFile(NodePath.resolve(configDirectory, override.noticeFile), "utf8")
         ).trim()
-      : ((await packageNoticeText(collected.packageRoot, packageNotices)) ??
-        (repositoryKey ? repositoryNotices.get(repositoryKey) : undefined));
+      : override?.excludeNoticeFiles?.length
+        ? ((await readPackageNoticeText(collected.packageRoot, override.excludeNoticeFiles)) ??
+          (repositoryKey ? repositoryNotices.get(repositoryKey) : undefined))
+        : ((await packageNoticeText(collected.packageRoot, packageNotices)) ??
+          (repositoryKey ? repositoryNotices.get(repositoryKey) : undefined));
+  const noticeText =
+    rawNoticeText && override?.noticePreamble
+      ? `${override.noticePreamble}\n\n${rawNoticeText}`
+      : rawNoticeText;
   if (!noticeText) {
     throw new Error(
       `${name}@${version} does not include a license or notice file. Add a package override with "noticeFile" or "generatedNotice" in the third-party license config.`,

@@ -446,5 +446,61 @@ export function defaultColors(file, source, css) {
       "missing grayscale treatment for theme previews");
     return source.replace(/row === 0 \? "#[\da-f]+" : row === 1 \? colors\.messageAction : "#[\da-f]+"/gi, blank);
   }
+  if (file === "apps/web/src/pierre-icons.ts") {
+    requireThat(/--gnull-doc-icon-pdf:\s*light-dark\(/.test(css),
+      "missing monochrome document icon token override");
+    return source.replace(/var\(--gnull-doc-icon-[a-z]+,\s*light-dark\([^)]+\)\)/gi, blank);
+  }
+  if (file.endsWith("/PierreEntryIcon.tsx")) {
+    requireThat(source.includes("useIsMonochromeTheme()") || source.includes("isMonochromeTheme()"),
+      "PierreEntryIcon must gate monochrome colors on monochrome theme state");
+    return source.replace(/const CHROMATIC_ICON_COLORS:[\s\S]*?\n\};/, blank);
+  }
+  if (file.endsWith("/usageProviders.ts")) {
+    requireThat(/--gnull-usage-provider-codex:/.test(css),
+      "missing monochrome usage provider color tokens");
+    return source.replace(/var\(--gnull-usage-provider-[a-z]+,\s*#[0-9a-f]+\)/gi, blank);
+  }
+  if (file.endsWith("/ProviderInstanceIcon.tsx")) {
+    requireThat(source.includes("isMonochromeTheme()"),
+      "ProviderInstanceIcon must gate monochrome logo colors on isMonochromeTheme()");
+    return source.replace(/const CHROMATIC_LOGO_COLOR_BY_PROVIDER:[\s\S]*?\n\};/, blank);
+  }
+  if (file === "packages/shared/src/terminalOutput.ts") {
+    requireThat(source.includes("MONOCHROME_TERMINAL_PALETTES"),
+      "terminalOutput must provide MONOCHROME_TERMINAL_PALETTES");
+    return source.replace(/export const TERMINAL_PALETTES = \{[\s\S]*?\} as const;/, blank)
+      .replace(/monochrome \? "#000000" : "#1f2328"/g, blank);
+  }
+  if (file === "packages/shared/src/htmlRender.ts") {
+    requireThat(source.includes("FIXED_MONOCHROME_COLORS"),
+      "htmlRender must provide FIXED_MONOCHROME_COLORS");
+    return source.replace(/const FIXED_COLORS = \{[\s\S]*?\} as const;/, blank);
+  }
+  if (file.endsWith("/UsageLimitsPooled.tsx")) {
+    requireThat(source.includes("data-account-chip") && /\[data-account-chip\]/.test(css),
+      "UsageLimitsPooled must override AccountChip in monochrome CSS");
+    return source.replace(/oklch\([^)]+\)/g, blank);
+  }
+  if (file === "apps/web/src/projectIconColors.ts") {
+    requireThat(/\[data-project-icon\]/.test(css) && /\[data-project-icon-swatch\]/.test(css),
+      "projectIconColors must be grayscaled in monochrome CSS");
+    return "";
+  }
+  if (file.endsWith("/sheet-paint.ts")) {
+    requireThat(source.includes("isMonochromeTheme()") && source.includes("monochromeSelection"),
+      "sheet-paint must gate neutral spreadsheet selection fill on isMonochromeTheme()");
+    return source.replace(/selection:\s*"rgba\(33,\s*115,\s*70,\s*0\.12\)"/, blank);
+  }
+  if (file.endsWith("/pdfViewer.css")) {
+    requireThat(
+      /\[data-pdf-text-layer\]\s+::selection/.test(css) &&
+        /\[data-pdf-text-layer\]\s+\.pdf-find-match/.test(css),
+      "t8gnull-theme.css must override chromatic pdfViewer selection and find-match colors",
+    );
+    return source
+      .replace(/\[data-pdf-text-layer\]\s+::selection\s*\{[^}]*\}/g, blank)
+      .replace(/\[data-pdf-text-layer\]\s+\.pdf-find-match\s*\{[^}]*\}/g, blank);
+  }
   return source;
 }

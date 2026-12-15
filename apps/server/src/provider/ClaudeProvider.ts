@@ -512,12 +512,9 @@ const probeClaudeCapabilities = (
       : 0;
     const platform = yield* HostProcess.Platform;
     const isolatedHome = login.environment.HOME?.trim();
-    if (
-      platform === "darwin" &&
-      isolatedHome &&
-      isolatedHome !== HostProcess.HomeDirectory.defaultValue()
-    ) {
+    if (platform === "darwin") {
       if (
+        !isolatedHome ||
         !ensureIsolatedMacOsKeychainSync(isolatedHome, {
           platform,
           forceUnlock: true,
@@ -651,14 +648,12 @@ const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
   const login = yield* claudeCliLogin(claudeEnvironment);
   const platform = yield* HostProcess.Platform;
   const isolatedHome = login.environment.HOME?.trim();
-  if (
-    platform === "darwin" &&
-    isolatedHome &&
-    isolatedHome !== HostProcess.HomeDirectory.defaultValue()
-  ) {
+  if (platform === "darwin") {
     if (
+      !isolatedHome ||
       !ensureIsolatedMacOsKeychainSync(isolatedHome, {
         platform,
+        forceUnlock: true,
         createHomeDir: true,
       })
     ) {

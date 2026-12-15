@@ -108,18 +108,14 @@ const readCursorCliUseHttp1ForAgent = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const env = yield* HostProcess.Environment;
-  const { CURSOR_CONFIG_DIR, XDG_CONFIG_HOME } = env;
   const isolatedPaths = resolveIsolatedProviderPaths(
     resolveForkBaseDir(env, yield* HostProcess.HomeDirectory),
     "cursor",
     undefined,
     true,
   );
-  const configDirectory = CURSOR_CONFIG_DIR?.trim()
-    ? CURSOR_CONFIG_DIR
-    : XDG_CONFIG_HOME?.trim()
-      ? path.join(XDG_CONFIG_HOME, "cursor")
-      : path.join(isolatedPaths.xdgConfigHome, "cursor");
+  // Read strictly from the isolated fork provider directory — never ambient host CURSOR_CONFIG_DIR / XDG_CONFIG_HOME.
+  const configDirectory = path.join(isolatedPaths.xdgConfigHome, "cursor");
   const configPath = path.join(configDirectory, "cli-config.json");
   const config = yield* fileSystem.readFileString(configPath).pipe(
     Effect.flatMap(decodeCursorCliConfig),

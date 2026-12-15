@@ -5,7 +5,10 @@ import fallbackUrl from "pdfjs-dist/wasm/openjpeg_nowasm_fallback.js?url";
 GlobalWorkerOptions.workerSrc = workerUrl;
 
 const standardFonts = import.meta.glob<string>(
-  "../../../node_modules/pdfjs-dist/standard_fonts/*",
+  [
+    "../../../node_modules/pdfjs-dist/standard_fonts/Foxit*.pfb",
+    "../../../node_modules/pdfjs-dist/standard_fonts/LICENSE_FOXIT",
+  ],
   { query: "?url", import: "default", eager: true },
 );
 const cMaps = import.meta.glob<string>("../../../node_modules/pdfjs-dist/cmaps/*.bcmap", {

@@ -5,7 +5,7 @@ import * as NodePath from "node:path";
 
 const repoRoot = NodePath.resolve(import.meta.dirname, "..");
 const notices = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt"];
-const targets = ["apps/server/dist", "apps/web/dist"];
+const targets = ["apps/server/dist", "apps/web/dist", "apps/desktop/dist-electron"];
 
 for (const relTarget of targets) {
   const dir = NodePath.join(repoRoot, relTarget);

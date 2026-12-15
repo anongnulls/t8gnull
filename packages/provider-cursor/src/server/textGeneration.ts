@@ -17,6 +17,7 @@ import type { CursorAuth } from "./auth.ts";
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
 import * as CursorSdk from "./CursorSdk.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { buildBareChildEnv } from "@t3tools/shared/brand";
 
 const CURSOR_TIMEOUT_MS = 180_000;
 
@@ -202,7 +203,7 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
 ) {
   const fs = yield* FileSystem.FileSystem;
   const sdk = yield* CursorSdk.CursorSdk;
-  const resolvedEnvironment = environment ?? process.env;
+  const resolvedEnvironment = environment ?? buildBareChildEnv(yield* HostProcess.Environment);
 
   const resolveCursorApiKey = Effect.fn("CursorTextGeneration.resolveCursorApiKey")(function* (
     operation: TextGenerationOperations.Operation,
@@ -236,12 +237,13 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
       const apiKey = yield* resolveCursorApiKey(operation);
       const sdkFailure = (detail: string) => (cause: unknown) =>
         new TextGenerationError({ operation, detail, cause });
-      // sandbox.json expands writable paths independently of settingSources; the public API cannot override it.
-      if (yield* fs.exists(`${yield* HostProcess.HomeDirectory}/.cursor/sandbox.json`)) {
+      // Check only inside the isolated provider synthetic HOME (never probe host ~/.cursor/sandbox.json).
+      const isolatedHome = resolvedEnvironment.HOME?.trim();
+      if (isolatedHome && (yield* fs.exists(`${isolatedHome}/.cursor/sandbox.json`))) {
         return yield* new TextGenerationError({
           operation,
           detail:
-            "Grok Build text generation cannot enforce workspace isolation with a custom ~/.cursor/sandbox.json. Use another text-generation provider.",
+            "Grok Build text generation cannot enforce workspace isolation with a custom sandbox.json inside the provider home. Use another text-generation provider.",
         });
       }
       const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cursor-text-" });

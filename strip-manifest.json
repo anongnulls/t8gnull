@@ -166,7 +166,15 @@
     "patches/@cursor__sdk@1.5.5.patch",
     "apps/web/src/components/device/models",
     "scripts/licenses/libatomic.LICENSE",
-    "apps/web/src/components/mcp/logos"
+    "apps/web/src/components/mcp/logos",
+    "scripts/build-npm-launcher.ts",
+    "scripts/build-npm-launcher.test.ts",
+    "scripts/npm-launcher",
+    "scripts/merge-release-update-manifests.ts",
+    "scripts/merge-release-update-manifests.test.ts",
+    "scripts/resolve-nightly-release.ts",
+    "apps/server/src/htmlRender/publicProxy.ts",
+    "apps/server/src/htmlRender/publicProxy.test.ts"
   ],
   "deleteWorkflowGlobs": [
     ".github/workflows/*.yml"
@@ -316,12 +324,18 @@
       "license": "Apache-2.0 AND OFL-1.1",
       "scope": "runtime",
       "reason": "Bundled Office document viewer Latin font metrics disclosed in THIRD_PARTY_LICENSES.txt."
+    },
+    {
+      "package": "@pierre/words",
+      "license": "Apache-2.0 AND CC-BY-4.0 AND OFL-1.1",
+      "scope": "runtime",
+      "reason": "Vendored apps/web/deps/words compiles WHATWG HTML entities (CC-BY-4.0) and STIX Two Math metrics (OFL-1.1) into dist/words.wasm; disclosed in NOTICE and THIRD_PARTY_LICENSES.txt."
     }
   ],
   "allowedSourceOnlyExternalDeps": [
     {
       "package": "@anthropic-ai/claude-agent-sdk",
-      "license": "SEE LICENSE IN LICENSE.md (Anthropic Commercial Terms)",
+      "license": "SEE LICENSE IN README.md",
       "reason": "Official first-party Anthropic Claude Agent SDK kept unmodified and externalized for local personal source-only builds with bidirectional Claude Code session control.",
       "externalizedIn": [
         "scripts/lib/cli-external-packages.ts",
@@ -345,7 +359,8 @@
     "apps/web/deps/words",
     "apps/web/src/terminal/ghostty/fonts",
     "native/libghostty-vt",
-    "apps/web/src/components/files/office"
+    "apps/web/src/components/files/office",
+    "native/hyprland-snap-shot/protocols"
   ],
   "pinnedBinaryDigests": {
     "apps/desktop/resources/icon.png": "6477372047d6dc1372cda099655013f520b35bf76ecef1aba49fd5bea79592b2",
@@ -378,6 +393,9 @@
     "apps/server/dist/THIRD_PARTY_LICENSES.txt",
     "apps/web/dist/LICENSE",
     "apps/web/dist/NOTICE",
-    "apps/web/dist/THIRD_PARTY_LICENSES.txt"
+    "apps/web/dist/THIRD_PARTY_LICENSES.txt",
+    "apps/desktop/dist-electron/LICENSE",
+    "apps/desktop/dist-electron/NOTICE",
+    "apps/desktop/dist-electron/THIRD_PARTY_LICENSES.txt"
   ]
 }

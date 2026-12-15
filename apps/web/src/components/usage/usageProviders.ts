@@ -13,42 +13,42 @@ type UsageProviderPresentation = {
 export const PROVIDER_PRESENTATION = {
   codex: {
     label: "Codex",
-    color: "var(--contrast-foreground)",
+    color: "var(--gnull-usage-provider-codex, #10a37f)",
     driverKind: ProviderDriverKind.make("codex"),
   },
   claude: {
     label: "Claude Code",
-    color: "color-mix(in oklab, var(--contrast-foreground) 88%, var(--background))",
+    color: "var(--gnull-usage-provider-claude, #d97757)",
     driverKind: ProviderDriverKind.make("claudeAgent"),
   },
   grok: {
     label: PROVIDER_DISPLAY_NAMES[ProviderDriverKind.make("grok")] ?? "Grok",
-    color: "color-mix(in oklab, var(--contrast-foreground) 72%, var(--background))",
+    color: "var(--gnull-usage-provider-grok, #3b82f6)",
     driverKind: ProviderDriverKind.make("grok"),
   },
   cursor: {
     label: PROVIDER_DISPLAY_NAMES[ProviderDriverKind.make("cursor")] ?? "Grok Build",
-    color: "#8b8b8b",
+    color: "var(--gnull-usage-provider-cursor, #6366f1)",
     driverKind: ProviderDriverKind.make("cursor"),
   },
   opencode: {
     label: "OpenCode",
-    color: "color-mix(in oklab, var(--contrast-foreground) 64%, var(--background))",
+    color: "var(--gnull-usage-provider-opencode, #14b8a6)",
     driverKind: ProviderDriverKind.make("opencode"),
   },
   antigravity: {
     label: "Antigravity",
-    color: "color-mix(in oklab, var(--contrast-foreground) 56%, var(--background))",
+    color: "var(--gnull-usage-provider-antigravity, #a855f7)",
     driverKind: ProviderDriverKind.make("antigravity"),
   },
   pi: {
     label: "Pi",
-    color: "color-mix(in oklab, var(--contrast-foreground) 80%, var(--background))",
+    color: "var(--gnull-usage-provider-pi, #eab308)",
     driverKind: ProviderDriverKind.make("pi"),
   },
   muse: {
     label: "Muse Code",
-    color: "color-mix(in oklab, var(--contrast-foreground) 48%, var(--background))",
+    color: "var(--gnull-usage-provider-muse, #ec4899)",
     driverKind: ProviderDriverKind.make("muse"),
   },
 } satisfies Record<UsageProviderKind, UsageProviderPresentation>;

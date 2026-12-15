@@ -160,15 +160,19 @@ export function resolveOnboardingProviderLoginCommand(
     const configDir = resolveIsolatedClaudeConfigDir(provider, instance, config);
     const isolatedHome =
       sanitizeEnvHomePath(provider.runtimePaths?.isolatedHomePath) ??
-      findInstanceEnvString(instance, "HOME");
+      findInstanceEnvString(instance, "HOME") ??
+      (configDir !== null ? `${configDir.replace(/\/+$/, "")}/home` : null);
     const withConfigDir = prefixProviderEnvCommand(
       "CLAUDE_CONFIG_DIR",
       configDir,
       baseCommand,
       platform,
     );
-    if (platform === "darwin" && isolatedHome !== null) {
-      return `HOME=${quoteShellEnvValue(isolatedHome, platform)} ${withConfigDir}`;
+    if (platform === "darwin") {
+      if (isolatedHome !== null) {
+        return `HOME=${quoteShellEnvValue(isolatedHome, platform)} ${withConfigDir}`;
+      }
+      return "t8gnull auth claude-login";
     }
     return withConfigDir;
   }

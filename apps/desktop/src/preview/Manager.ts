@@ -3442,6 +3442,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
                 skipTransformProcessType: true,
               });
             }
+            pipWebContents.setWindowOpenHandler(() => ({ action: "deny" }));
+            pipWebContents.on("will-navigate", (event) => {
+              event.preventDefault();
+            });
+            pipWebContents.on("will-redirect", (event) => {
+              event.preventDefault();
+            });
             pipWebContents.on("did-finish-load", onDidFinishLoad);
           },
         ).pipe(

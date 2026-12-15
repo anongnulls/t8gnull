@@ -2143,19 +2143,10 @@ export const preflightMacDesktopBuild = Effect.fn("preflightMacDesktopBuild")(fu
   arch: typeof BuildArch.Type,
 ) {
   const rustTargets = resolveResourceMonitorRustTargets("mac", arch);
-  const reuseResourceMonitor = yield* Config.Boolean("T8GNULL_DESKTOP_REUSE_RESOURCE_MONITOR").pipe(
-    Config.withDefault(false),
-  );
   const checks = yield* Effect.all(
     {
-      rust: reuseResourceMonitor
-        ? Effect.succeed(true)
-        : Effect.all([
-            desktopBuildProbeSucceeds(ChildProcess.make("cargo", ["--version"]), "cargo"),
-            Effect.forEach(rustTargets, rustTargetIsInstalled).pipe(
-              Effect.map((results) => results.every(Boolean)),
-            ),
-          ]).pipe(Effect.map(([cargo, targets]) => cargo && targets)),
+      // native/resource-monitor is removed in t8gnull, so macOS builds do not require Rust/Cargo.
+      rust: Effect.succeed(true),
       clang: desktopBuildProbeSucceeds(ChildProcess.make("clang", ["--version"]), "clang"),
       make: desktopBuildProbeSucceeds(ChildProcess.make("make", ["--version"]), "make"),
       sips: desktopBuildProbeSucceeds(ChildProcess.make("sips", ["--help"]), "sips"),
@@ -4223,7 +4214,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     packageManager: rootPackageJson.packageManager,
     description:
       "t8gnull is a privacy-first, zero-egress desktop and server interface for local coding agents.",
-    license: "MIT",
+    license: "MIT AND LGPL-2.1-or-later",
     homepage: "https://github.com/tenignull/t8gnull",
     author: "t8gnull contributors",
     main: "apps/desktop/dist-electron/boot.cjs",
@@ -4295,7 +4286,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
   }
 
-  // Stage root LICENSE, NOTICE, THIRD_PARTY_LICENSES.txt, and NODE_LICENSE.txt into extraResources -> Contents/Resources/.
+  // Stage root LICENSE, NOTICE, THIRD_PARTY_LICENSES.txt, NODE_LICENSE.txt, and LGPL FFmpeg notices into extraResources -> Contents/Resources/.
   const stagedLicensesDir = path.join(stageProdResourcesDir, "licenses");
   yield* fs.makeDirectory(stagedLicensesDir, { recursive: true });
   yield* fs.copyFile(path.join(repoRoot, "LICENSE"), path.join(stagedLicensesDir, "LICENSE"));
@@ -4307,6 +4298,14 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   yield* fs.copyFile(
     path.join(repoRoot, "scripts/licenses/NODE_LICENSE.txt"),
     path.join(stagedLicensesDir, "NODE_LICENSE.txt"),
+  );
+  yield* fs.copyFile(
+    path.join(repoRoot, "scripts/licenses/LICENSE-FFMPEG"),
+    path.join(stagedLicensesDir, "LICENSE-FFMPEG"),
+  );
+  yield* fs.copyFile(
+    path.join(repoRoot, "scripts/licenses/FFMPEG-SOURCE.md"),
+    path.join(stagedLicensesDir, "FFMPEG-SOURCE.md"),
   );
 
   // Remove build-time patches/, pnpm-workspace.yaml, pnpm-lock.yaml, and vendor *.map files

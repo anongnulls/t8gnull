@@ -6,7 +6,7 @@ The [architecture overview](../ARCHITECTURE.md) maps the desktop client, server 
 - [Privacy audit](../PRIVACY_AUDIT.md) covers network activity, local data and the limits of the checks.
 - [Security policy](../SECURITY.md) explains how to report a security issue.
 - [Performance ledger](../PERF_LEDGER.md) describes the measurements and their scope.
-- [Contributing](../CONTRIBUTING.md) covers changes and verification.
+- [Contributing](../CONTRIBUTING.md) explains repository contribution status and links to security reporting.
 - [Third-party notices](../THIRD_PARTY_LICENSES.txt) list dependency licenses.
 
 ## Internals

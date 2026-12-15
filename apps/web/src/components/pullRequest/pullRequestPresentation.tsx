@@ -59,6 +59,7 @@ export function PullRequestLabelChip({
     <Badge
       size={size}
       variant={color ? "label" : "secondary"}
+      data-pr-label
       className={cn("min-w-0 max-w-40 shrink justify-start", className)}
       {...(focusable && label.description ? { tabIndex: 0 } : {})}
       {...(color ? { style: { "--label": color } as CSSProperties } : {})}
@@ -484,6 +485,7 @@ export function PullRequestActorAvatar({
     <img
       aria-hidden
       alt=""
+      data-slot="avatar"
       src={avatarUrl}
       loading="lazy"
       className={cn("size-4 shrink-0 rounded-full bg-muted object-cover", className)}

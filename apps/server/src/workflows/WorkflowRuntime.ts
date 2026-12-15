@@ -171,7 +171,7 @@ const evaluate = async (url: string, evaluation: Evaluation): Promise<ReadonlyAr
     const current = evaluating.getStore();
     if (current === undefined || !current.open) {
       throw new Error(
-        "T3.workflow was called after its file finished loading. Call it at the top of the file.",
+        "t8gnull.workflow was called after its file finished loading. Call it at the top of the file.",
       );
     }
     const definition = api.workflow(...input);
@@ -179,6 +179,7 @@ const evaluate = async (url: string, evaluation: Evaluation): Promise<ReadonlyAr
     return definition;
   }) as typeof api.workflow;
   Object.assign(globalThis, {
+    t8gnull: { ...t3, workflow },
     T3: { ...t3, workflow },
     Effect: effect,
     Schema: schema,
@@ -212,7 +213,7 @@ const evaluate = async (url: string, evaluation: Evaluation): Promise<ReadonlyAr
           : undefined;
   if (listed === undefined) {
     throw new Error(
-      "The default export is not a workflow or a list of them. Call T3.workflow(…), or export what it returned.",
+      "The default export is not a workflow or a list of them. Call t8gnull.workflow(…), or export what it returned.",
     );
   }
   return [...new Set([...evaluation.registered, ...listed])];
@@ -256,7 +257,8 @@ export const loadDefinitions = Effect.fn("WorkflowRuntime.loadDefinitions")(func
   if (!definitions.every(isDefinition)) {
     return yield* new WorkflowDefinitionsLoadError({
       module,
-      cause: "Something it exports is not a workflow. Export only what `T3.workflow` returned.",
+      cause:
+        "Something it exports is not a workflow. Export only what `t8gnull.workflow` returned.",
     });
   }
   return definitions;

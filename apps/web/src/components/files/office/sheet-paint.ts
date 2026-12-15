@@ -1,5 +1,6 @@
 // Adapted from opencode (MIT). Copyright (c) 2025 opencode. See LICENSE.opencode.
 import { rangeRect, type CellRange, type GridMeta } from "@betteroffice/xlsx/headless";
+import { isMonochromeTheme } from "../../../lib/isMonochromeTheme";
 import { columnName } from "./sheet-cells";
 import type { SheetFrame, SheetFrameRequest } from "./sheet-protocol";
 
@@ -14,6 +15,7 @@ const colours = {
   selectedLabel: "#4b4b4b",
   accent: "#5e5e5e",
   selection: "rgba(33, 115, 70, 0.12)",
+  monochromeSelection: "rgba(0, 0, 0, 0.10)",
 };
 
 const font = "11px ui-sans-serif, system-ui, sans-serif";
@@ -299,7 +301,7 @@ export function paintSelection(
 
     if (active) context.rect(active.x, active.y, active.w, active.h);
 
-    context.fillStyle = colours.selection;
+    context.fillStyle = isMonochromeTheme() ? colours.monochromeSelection : colours.selection;
     context.fill("evenodd");
   }
 

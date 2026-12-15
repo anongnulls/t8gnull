@@ -177,11 +177,29 @@ const make = Effect.gen(function* () {
 
   const endpoint = Effect.fn("DesktopBrowserChannel.endpoint")(function* (key: DesktopTabKey) {
     const id = keyOf(key);
-    const secret = NodeCrypto.randomBytes(24).toString("base64url");
+    const secret = NodeCrypto.randomBytes(64).toString("base64url");
     const server = yield* NodeSocketServer.makeWebSocket({
       host: "127.0.0.1",
       port: 0,
       path: `/${secret}`,
+      verifyClient: (info: {
+        readonly req: {
+          readonly headers: {
+            readonly host?: string | undefined;
+            readonly origin?: string | undefined;
+          };
+        };
+      }) => {
+        const host = (info.req.headers.host ?? "").trim().toLowerCase();
+        if (host.length > 0 && !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(host)) {
+          return false;
+        }
+        // Reject browser cross-site WebSocket upgrades; in-process Playwright sends no Origin header.
+        if (info.req.headers.origin !== undefined) {
+          return false;
+        }
+        return true;
+      },
     }).pipe(Effect.orDie);
     const queue = yield* Queue.unbounded<string>();
     inbound.set(id, queue);

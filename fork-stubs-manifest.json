@@ -307,7 +307,27 @@
     "LICENSE",
     "NOTICE",
     "THIRD_PARTY_LICENSES.txt",
-    "scripts/copy-dist-notices.mjs"
+    "scripts/copy-dist-notices.mjs",
+    "scripts/licenses/LICENSE-FFMPEG",
+    "scripts/licenses/FFMPEG-SOURCE.md",
+    "native/hyprland-snap-shot/protocols/LICENSE",
+    "apps/web/src/components/files/pdfDocument.ts",
+    "apps/server/scripts/cli.ts",
+    "scripts/sync-third-party-license-notices.ts",
+    "scripts/lib/third-party-licenses.ts",
+    "third-party-licenses.config.json",
+    "apps/server/src/mcp/AgentMcpServers.ts",
+    "apps/server/src/mcp/AgentMcpServers.test.ts",
+    "apps/server/src/cli/auth.ts",
+    "apps/server/src/auth/utils.ts",
+    "apps/server/src/auth/PairingGrantStore.ts",
+    "apps/server/src/httpCors.ts",
+    "apps/server/src/preview/DesktopBrowserChannel.ts",
+    "apps/desktop/src/main.ts",
+    "apps/desktop/src/snapShot/SnapShotTransition.ts",
+    "packages/provider-cursor/src/server/CursorSdk.ts",
+    "packages/provider-cursor/src/server/textGeneration.ts",
+    "packages/provider-acp-registry/src/server/adapter.ts"
   ],
   "preserveUntouched": [
     "apps/server/src/persistence/Migrations.ts",
@@ -532,6 +552,106 @@
     {
       "path": "apps/web/src/components/ui/standalone-page.tsx",
       "reason": "Share the compact loading and error indicators on standalone pages.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/projectIconColors.ts",
+      "reason": "Keep real project icon color classes for non-default themes while t8gnull-theme.css neutralizes them in default monochrome.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/pierre-icons.ts",
+      "reason": "Route document icon strokes through monochrome CSS variables with chromatic defaults for non-default themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/chat/PierreEntryIcon.tsx",
+      "reason": "Apply neutral file-type icon colors only while the default monochrome theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/usage/usageProviders.ts",
+      "reason": "Route usage provider colors through monochrome CSS variables with chromatic defaults for non-default themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/chat/ProviderInstanceIcon.tsx",
+      "reason": "Apply neutral provider logo colors only while the default monochrome theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/chat/CommandOutputPanel.tsx",
+      "reason": "Map ANSI SGR command output to the neutral monochrome palette only while the default theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/shared/src/terminalOutput.ts",
+      "reason": "Provide neutral monochrome ANSI SGR palette and 256/truecolor luminance remapping when monochrome is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/usage/UsageLimitsPooled.tsx",
+      "reason": "Route usage bar fills and account chips through monochrome CSS overrides when the default theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/usage/UsageLimits.tsx",
+      "reason": "Route usage progress bar fills through monochrome CSS overrides when the default theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/settings/ProviderAccentColorPicker.tsx",
+      "reason": "Tag accent color picker and swatch for monochrome grayscale filtering when the default theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/hooks/useHtmlRenderTheme.ts",
+      "reason": "Pass monochrome state into HTML render frame CSS tokens when the default theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/shared/src/htmlRender.ts",
+      "reason": "Supply pure neutral status and chart tokens for HTML render frames when monochrome is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/files/office/sheet-paint.ts",
+      "reason": "Use neutral selection fill on the monochrome spreadsheet canvas.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/ProjectFavicon.tsx",
+      "reason": "Tag project emoji and lucide icons for monochrome grayscale filtering when the default theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/settings/ProjectIconPickerDialog.tsx",
+      "reason": "Tag project icon color swatches and emoji buttons for monochrome grayscale filtering when the default theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/chat/SnapShotAttachmentDetails.tsx",
+      "reason": "Tag snapshot app icons for monochrome grayscale filtering when the default theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/pullRequest/pullRequestPresentation.tsx",
+      "reason": "Tag pull request labels and avatars for monochrome grayscale filtering when the default theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/hooks/useTheme.ts",
+      "reason": "Expose reactive useIsMonochromeTheme() subscription so memoized components update cleanly across theme switches and live previews.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/chat/ModelMentionChip.tsx",
+      "reason": "Subscribe to useIsMonochromeTheme() so model mention chips restore brand accent colors on non-default themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/chat/V2LifecycleRow.tsx",
+      "reason": "Subscribe to useIsMonochromeTheme() so provider label colors update cleanly across theme switches.",
       "scope": "web-theme"
     }
   ]

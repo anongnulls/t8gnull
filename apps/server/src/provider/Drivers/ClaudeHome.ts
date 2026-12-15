@@ -47,8 +47,7 @@ const cleanClaudeHostEnvironment = (
   // On macOS, Claude Code derives its Keychain account name from USER; missing USER causes
   // stored OAuth logins to read as signed out under extendEnv: false.
   if (platform === "darwin" && !environment.USER?.trim()) {
-    const fallbackUser =
-      environment.LOGNAME?.trim() || (host.HOME?.trim() ? readOsUsername() : undefined);
+    const fallbackUser = environment.LOGNAME?.trim() || readOsUsername();
     if (fallbackUser) environment.USER = fallbackUser;
   }
   return environment;
@@ -263,15 +262,18 @@ export const claudeSignedOutMessage = (input: {
       ? "Claude Code is not signed in. Sign in to Claude Code in this provider's settings, or run `claude auth login`, then try again."
       : "Claude could not authenticate. Sign in to Claude Code in this provider's settings, or run `claude auth login` on this environment's machine, then start a new thread. For API-key authentication, check this instance's configured credentials.";
   }
+  const platform = input.platform ?? HostProcess.Platform.defaultValue();
   const loginCommand = formatClaudeLoginCommand(
     configDir,
-    input.platform ?? HostProcess.Platform.defaultValue(),
+    platform,
     input.isolatedHomeDir,
   );
+  const cliLoginHint =
+    platform === "darwin" ? " run `t8gnull auth claude-login`, or" : "";
   const fromCwd = ABSOLUTE_CONFIG_DIR_PATTERN.test(configDir)
     ? ""
     : ` from ${quotePath(input.cwd)}`;
   return context === "status"
-    ? `Claude Code is not signed in for this instance's isolated Claude profile (${quotePath(configDir)}, separate from ~/.claude). Sign in to Claude Code in this provider's settings, or run \`${loginCommand}\`${fromCwd}, then try again.`
-    : `Claude could not authenticate in this instance's isolated Claude profile (${quotePath(configDir)}, separate from ~/.claude). Sign in to Claude Code in this provider's settings, or run \`${loginCommand}\` on this environment's machine${fromCwd}, then start a new thread. For API-key authentication, check this instance's configured credentials.`;
+    ? `Claude Code is not signed in for this instance's isolated Claude profile (${quotePath(configDir)}, separate from ~/.claude). Sign in to Claude Code in this provider's settings,${cliLoginHint} run \`${loginCommand}\`${fromCwd}, then try again.`
+    : `Claude could not authenticate in this instance's isolated Claude profile (${quotePath(configDir)}, separate from ~/.claude). Sign in to Claude Code in this provider's settings,${cliLoginHint} run \`${loginCommand}\` on this environment's machine${fromCwd}, then start a new thread. For API-key authentication, check this instance's configured credentials.`;
 };

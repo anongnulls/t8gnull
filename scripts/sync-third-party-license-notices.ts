@@ -53,6 +53,54 @@ const mergedEntries: ReadonlyArray<ThirdPartyLicenseEntry> = [
   ...EXTRA_PLATFORM_AND_RUNTIME_NOTICES.filter((extra) => !existingKeys.has(extra.name)),
 ].sort((a, b) => a.name.localeCompare(b.name));
 
+interface LockedRustCrate {
+  readonly name: string;
+  readonly version: string;
+  readonly helpers: ReadonlyArray<string>;
+}
+
+async function parseRustCargoLocks(): Promise<ReadonlyArray<LockedRustCrate>> {
+  const lockFiles: ReadonlyArray<{ readonly helper: string; readonly relPath: string }> = [
+    { helper: "hyprland-snap-shot", relPath: "native/hyprland-snap-shot/Cargo.lock" },
+    { helper: "kde-snap-shot", relPath: "native/kde-snap-shot/Cargo.lock" },
+  ];
+  const byCrate = new Map<string, { name: string; version: string; helpers: Set<string> }>();
+  for (const { helper, relPath } of lockFiles) {
+    const absPath = NodePath.join(REPO_ROOT, relPath);
+    let raw: string;
+    try {
+      raw = await NodeFSP.readFile(absPath, "utf8");
+    } catch {
+      continue;
+    }
+    const blocks = raw.split(/\n\[\[package\]\]\n/).slice(1);
+    for (const block of blocks) {
+      const nameMatch = /^name = "([^"]+)"/m.exec(block);
+      const versionMatch = /^version = "([^"]+)"/m.exec(block);
+      const sourceMatch = /^source = "([^"]+)"/m.exec(block);
+      if (!nameMatch || !versionMatch || !sourceMatch) continue;
+      const name = nameMatch[1]!;
+      const version = versionMatch[1]!;
+      const key = `${name}@${version}`;
+      const existing = byCrate.get(key);
+      if (existing) {
+        existing.helpers.add(helper);
+      } else {
+        byCrate.set(key, { name, version, helpers: new Set([helper]) });
+      }
+    }
+  }
+  return [...byCrate.values()]
+    .map((entry) => ({
+      name: entry.name,
+      version: entry.version,
+      helpers: [...entry.helpers].sort((a, b) => a.localeCompare(b)),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version));
+}
+
+const rustCrates = await parseRustCargoLocks();
+
 function formatEntry(entry: ThirdPartyLicenseEntry): string {
   const versionSuffix = entry.version ? `@${entry.version}` : "";
   const header = `${entry.name}${versionSuffix} [${entry.license}]`;
@@ -74,11 +122,23 @@ The MIT License in LICENSE applies strictly to t8gnull's own source code and
 fork modifications. Local source builds (macOS .app and server bundles) also
 include third-party components under their own respective licenses:
 - Electron / Chromium (MIT / BSD-3-Clause; includes dynamically linked
-  LGPL-2.1+ libffmpeg.dylib and Chromium third-party components in
-  LICENSES.chromium.html and LICENSE.electron.txt).
+  LGPL-2.1-or-later libffmpeg.dylib / libffmpeg.so / ffmpeg.dll; see
+  LICENSE-FFMPEG, FFMPEG-SOURCE.md for LGPL-2.1 §6 source availability and
+  dynamic relinking instructions, LICENSES.chromium.html, and
+  LICENSE.electron.txt). Locally built desktop artifacts carry SPDX expression
+  "MIT AND LGPL-2.1-or-later".
 - Node.js runtime helper (MIT; full text below and in NODE_LICENSE.txt).
-- pdfjs-dist standard fonts: Red Hat Liberation Sans (GPL-2.0 with Font
-  Exception; verbatim license shipped alongside the font files).
+- pdfjs-dist standard fonts: ONLY BSD-3-Clause Foxit Type 1 fonts
+  (Foxit*.pfb + standard_fonts/LICENSE_FOXIT) are bundled into web/app builds;
+  GPL-2.0 Red Hat Liberation Sans fonts are strictly excluded.
+- Patched @pierre/diffs@1.7.0-beta.4 (Apache-2.0): locally patched via
+  patches/@pierre__diffs@1.7.0-beta.4.patch with Apache-2.0 §4(b) modification
+  notices in each patched JS/d.ts file and below.
+- Linux desktop snapshot helpers (native/hyprland-snap-shot,
+  native/kde-snap-shot) include BSD-3-Clause Hyprland Wayland protocol files
+  (Copyright © 2022 Vaxry; Copyright © 2025 WhySoBad; verbatim text below and
+  in native/hyprland-snap-shot/protocols/LICENSE) and locked permissive Rust
+  crates listed in Section 6.
 - @anthropic-ai/claude-agent-sdk (unmodified, externalized in node_modules with
   Anthropic's verbatim LICENSE.md; Copyright (c) Anthropic PBC, All rights
   reserved, subject to Anthropic's Commercial / SDK Terms of Service).
@@ -137,6 +197,14 @@ The following upstream packages are NOT included in t8gnull:
 5. Complete Production Dependency & Custom Third-Party Notices (${String(mergedEntries.length)} entries)
 ======================================================================================`,
   ...mergedEntries.map(formatEntry),
+  `6. Linux Native Snapshot Helper Rust Crates (${String(rustCrates.length)} locked crates)
+======================================================================================
+The optional Linux Wayland snapshot helpers (native/hyprland-snap-shot and
+native/kde-snap-shot) are compiled from source during Linux desktop builds using
+the locked Cargo.lock dependencies below (all sourced from crates.io under
+permissive MIT / Apache-2.0 / BSD / Zlib / ISC / Unicode-3.0 licenses):
+
+${rustCrates.map((crate) => `- ${crate.name}@${crate.version} (helpers: ${crate.helpers.join(", ")}) — https://crates.io/crates/${crate.name}/${crate.version}`).join("\n")}`,
 ];
 
 await NodeFSP.writeFile(outputFile, `${sections.join("\n\n")}\n`, "utf8");

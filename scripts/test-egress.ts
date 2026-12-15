@@ -58,6 +58,38 @@ function commandExists(cmd: string): boolean {
  * On Linux, re-exec this harness inside an isolated kernel network namespace (`unshare -n`)
  * with ONLY `lo` brought up, so zero external network interfaces or kernel routes exist.
  */
+/**
+ * Unfirewalled negative control on macOS proving `/usr/bin/sandbox-exec` with
+ * `MAC_LOOPBACK_POLICY` actually blocks external IP egress at the kernel level.
+ */
+function verifyMacSandboxIsolation(): void {
+  if (PLATFORM !== "darwin") return;
+  if (!NodeFS.existsSync(MAC_SANDBOX)) {
+    if (isStrictSandboxRequired()) {
+      throw new Error(`${MAC_SANDBOX} is required on macOS when OS sandbox verification is enabled.`);
+    }
+    return;
+  }
+  const probe = NodeChildProcess.spawnSync(
+    MAC_SANDBOX,
+    [
+      "-p",
+      MAC_LOOPBACK_POLICY,
+      process.execPath,
+      "-e",
+      'const net=require("node:net"); const s=net.connect({host:"1.1.1.1",port:443}); s.setTimeout(2000,()=>{console.error("TIMEOUT");process.exit(3);}); s.on("connect",()=>{console.error("UNEXPECTED_CONNECT");process.exit(2);}); s.on("error",(e)=>{console.log(e.code||e.message);process.exit(0);});',
+    ],
+    { encoding: "utf8", timeout: 10_000 },
+  );
+  const code = (probe.stdout || "").trim();
+  if (probe.status !== 0 || !/^(?:EPERM|EACCES|ENETUNREACH|EHOSTUNREACH)$/.test(code)) {
+    throw new Error(
+      `macOS sandbox-exec negative control failed (status=${String(probe.status)}, stdout=${JSON.stringify(code)}, stderr=${JSON.stringify((probe.stderr || "").trim())})`,
+    );
+  }
+  console.log(`  OK: macOS sandbox-exec negative control blocked unfirewalled 1.1.1.1:443 (${code}).`);
+}
+
 function ensureLinuxKernelNetns(): boolean {
   if (PLATFORM !== "linux") return false;
   if (process.env.T8GNULL_EGRESS_IN_NETNS === "1") return true;
@@ -502,11 +534,28 @@ function runFirewallMatrix(env: NodeJS.ProcessEnv, useMacSandbox: boolean): void
       assert.ok(headers.authorization === "Bearer synthetic");
       assert.equal(headers["connect-protocol-version"], "1");
       assert.equal(headers["x-cursor-client-type"], "cli");
-      assert.ok([undefined, "node", "undici"].includes(headers["user-agent"]));
+      assert.equal(headers["user-agent"], "fetch");
       const forbidden = /^(?:x-stainless-|x-openrouter-|x-b3-|x-title$|http-referer$|referer$|openai-(?:organization|project)$|b3$|traceparent$|tracestate$|baggage$|cookie$)/;
       assert.ok(!Object.keys(headers).some(name => forbidden.test(name)), "Unexpected metadata in loopback request.");
+      // Prove global outbound header scrubbing strips SDK/fingerprint/trace headers on fetch().
+      await fetch("http://" + endpoint + "/scrub-probe", {
+        headers: {
+          "X-Stainless-OS": "MacOS",
+          "HTTP-Referer": "https://example.invalid",
+          "X-Title": "t3code",
+          "X-OpenRouter-Title": "t3code",
+          "OpenAI-Organization": "org-probe",
+          "OpenAI-Project": "proj-probe",
+          "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+          "User-Agent": "t3code/0.1.15",
+        },
+      });
+      assert.equal(requests.length, 2);
+      const scrubbedHeaders = requests[1].headers;
+      assert.equal(scrubbedHeaders["user-agent"], "fetch");
+      assert.ok(!Object.keys(scrubbedHeaders).some(name => forbidden.test(name)), "Outbound header scrubbing missed a forbidden header.");
       assert.equal(getEgressFirewallStats().blockedCount, blocked);
-      console.log("  OK: Captured one loopback usage request with synthetic authorization, checked headers and decoded the result.");
+      console.log("  OK: Captured loopback usage and header-scrubbing requests with zero leaked metadata.");
     } finally {
       fixture.close();
     }
@@ -527,6 +576,51 @@ function runFirewallMatrix(env: NodeJS.ProcessEnv, useMacSandbox: boolean): void
     throw new Error(`Firewall matrix failed:\n${res.stdout}\n${res.stderr}`);
   }
   process.stdout.write(res.stdout);
+
+  // Separate isolated proof that DNS rebinding of an allowlisted host to IMDS is blocked
+  // post-resolution on both dns.lookup and dns.promises.lookup.
+  const rebindScript = `
+    import assert from "node:assert/strict";
+    import { createRequire } from "node:module";
+    const require = createRequire(import.meta.url);
+    const dns = require("node:dns");
+    dns.lookup = function (_host, ...rest) {
+      const cb = rest[rest.length - 1];
+      if (typeof cb === "function") queueMicrotask(() => cb(null, "169.254.169.254", 4));
+    };
+    dns.promises.lookup = async function () {
+      return { address: "fd00:ec2::254", family: 6 };
+    };
+    process.env.T8GNULL_ALLOWED_EGRESS_HOSTS = "rebind.example.test";
+    const { installEgressFirewall } = await import("../packages/shared/src/security/egressFirewall.ts");
+    installEgressFirewall({ allowLoopbackOnly: true });
+    await new Promise((resolve, reject) => {
+      dns.lookup("rebind.example.test", (err) => {
+        if (err && err.code === "ERR_T8GNULL_EGRESS_BLOCKED") return resolve();
+        reject(new Error("Expected dns.lookup post-resolution IMDS block, got " + String(err)));
+      });
+    });
+    await assert.rejects(
+      () => dns.promises.lookup("rebind.example.test"),
+      (err) => err && err.code === "ERR_T8GNULL_EGRESS_BLOCKED",
+    );
+    console.log("  OK: DNS rebinding of allowlisted host to IMDS (169.254.169.254 / fd00:ec2::254) blocked post-resolution.");
+  `;
+  const rebindArgs = ["--input-type=module", "-e", rebindScript];
+  const rebindRes = NodeChildProcess.spawnSync(
+    useMacSandbox ? MAC_SANDBOX : process.execPath,
+    useMacSandbox ? ["-p", MAC_LOOPBACK_POLICY, process.execPath, ...rebindArgs] : rebindArgs,
+    {
+      encoding: "utf8",
+      cwd: import.meta.dirname,
+      env,
+      timeout: 15_000,
+    },
+  );
+  if (rebindRes.status !== 0) {
+    throw new Error(`DNS rebinding IMDS proof failed:\n${rebindRes.stdout}\n${rebindRes.stderr}`);
+  }
+  process.stdout.write(rebindRes.stdout);
 }
 
 async function terminateAndWait(child: NodeChildProcess.ChildProcess): Promise<void> {
@@ -673,7 +767,14 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
     ? NodeChildProcess.spawn(
         "/usr/bin/sandbox-exec",
         ["-p", MAC_LOOPBACK_POLICY, process.execPath, ...serverArgs],
-        { stdio: ["pipe", "pipe", "pipe", "pipe"], env: spawnEnv },
+        {
+          stdio: ["pipe", "pipe", "pipe", "pipe"],
+          env: {
+            ...spawnEnv,
+            OPENAI_API_KEY: "sk-egress-terminal-sentinel",
+            AWS_SECRET_ACCESS_KEY: "aws-egress-terminal-sentinel",
+          },
+        },
       )
     : useLinuxStrace
       ? NodeChildProcess.spawn(
@@ -689,11 +790,22 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
             process.execPath,
             ...serverArgs,
           ],
-          { stdio: ["pipe", "pipe", "pipe", "pipe"], env: spawnEnv },
+          {
+            stdio: ["pipe", "pipe", "pipe", "pipe"],
+            env: {
+              ...spawnEnv,
+              OPENAI_API_KEY: "sk-egress-terminal-sentinel",
+              AWS_SECRET_ACCESS_KEY: "aws-egress-terminal-sentinel",
+            },
+          },
         )
       : NodeChildProcess.spawn(process.execPath, serverArgs, {
           stdio: ["pipe", "pipe", "pipe", "pipe"],
-          env: spawnEnv,
+          env: {
+            ...spawnEnv,
+            OPENAI_API_KEY: "sk-egress-terminal-sentinel",
+            AWS_SECRET_ACCESS_KEY: "aws-egress-terminal-sentinel",
+          },
         });
 
   let stderrBuf = "";
@@ -814,6 +926,31 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
       );
     }
     console.log("  OK: Origin-less Sec-Fetch-Site: same-site cookie request rejected with 403.");
+
+    const authSessionRes = await rawHttpRequest({
+      port,
+      path: "/api/auth/session",
+      headers: { Host: `127.0.0.1:${port}` },
+    });
+    if (authSessionRes.status !== 200) {
+      throw new Error(`Expected 200 on GET /api/auth/session, got ${authSessionRes.status}`);
+    }
+    const authSessionJson = JSON.parse(authSessionRes.body) as {
+      auth?: { sessionCookieName?: string };
+    };
+    const cookieName = authSessionJson.auth?.sessionCookieName;
+    if (
+      typeof cookieName !== "string" ||
+      !cookieName.startsWith("t8gnull_session") ||
+      cookieName.includes("t3_session")
+    ) {
+      throw new Error(
+        `Unexpected auth.sessionCookieName in /api/auth/session: ${JSON.stringify(cookieName)}`,
+      );
+    }
+    console.log(
+      `  OK: GET /api/auth/session reports fork-branded cookie (${cookieName}).`,
+    );
 
     const privacyRes = await rawHttpRequest({
       port,
@@ -1055,12 +1192,25 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
       ws.binaryType = "arraybuffer";
       const decoder = new TextDecoder();
       let outputAccum = "";
+      let controlLog = "";
       let binaryFramesSeen = 0;
+      let commandSent = false;
+      const sendProbeCommand = () => {
+        if (commandSent) return;
+        commandSent = true;
+        ws.send(
+          encodeTerminalBinaryFrame({
+            type: TERMINAL_FRAME_TYPE.input,
+            payload:
+              'echo "GNULL_BIN_PTY_OK:${OPENAI_API_KEY:-STRIPPED}:${AWS_SECRET_ACCESS_KEY:-STRIPPED}"\n',
+          }),
+        );
+      };
       const timer = setTimeout(() => {
         ws.close();
         reject(
           new Error(
-            `Timed out waiting for GNULL_BIN_PTY_OK on /ws/terminal (frames=${binaryFramesSeen}, output=${JSON.stringify(outputAccum.slice(-200))})`,
+            `Timed out waiting for GNULL_BIN_PTY_OK on /ws/terminal (frames=${binaryFramesSeen}, control=${JSON.stringify(controlLog.slice(-200))}, output=${JSON.stringify(outputAccum.slice(-200))})`,
           ),
         );
       }, 8_000);
@@ -1073,23 +1223,28 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
           payload: new Uint8Array([0xff, 0xff, 0xff, 0xff]),
         });
         ws.send(oversizedResize);
-        // Send valid resize + real command input.
+        // Send valid resize, then send the command once the PTY is ready.
         ws.send(encodeTerminalResizeFrame(120, 40));
-        ws.send(
-          encodeTerminalBinaryFrame({
-            type: TERMINAL_FRAME_TYPE.input,
-            payload: "echo GNULL_BIN_PTY_OK\r",
-          }),
-        );
+        setTimeout(sendProbeCommand, 250);
       };
       ws.onmessage = (event) => {
         if (!(event.data instanceof ArrayBuffer)) return;
         const frame = decodeTerminalBinaryFrame(new Uint8Array(event.data));
         if (!frame) return;
         binaryFramesSeen += 1;
+        if (frame.type === TERMINAL_FRAME_TYPE.control) {
+          controlLog += decoder.decode(frame.payload) + "\n";
+          return;
+        }
         if (frame.type === TERMINAL_FRAME_TYPE.output) {
           outputAccum += decoder.decode(frame.payload);
-          if (outputAccum.includes("GNULL_BIN_PTY_OK")) {
+          if (outputAccum.includes("sk-egress-terminal-sentinel") || outputAccum.includes("aws-egress-terminal-sentinel")) {
+            clearTimeout(timer);
+            ws.close();
+            reject(new Error("Ambient host secret leaked into interactive /ws/terminal PTY environment."));
+            return;
+          }
+          if (outputAccum.includes("GNULL_BIN_PTY_OK:STRIPPED:STRIPPED")) {
             clearTimeout(timer);
             ws.close();
             resolve();
@@ -1140,7 +1295,15 @@ function runHarnessIsolationSentinelSuite(tempHome: string): void {
   const pnpmBin = PLATFORM === "win32" ? "pnpm.cmd" : "pnpm";
   const result = NodeChildProcess.spawnSync(
     pnpmBin,
-    ["exec", "vp", "test", "run", "apps/server/src/provider/HarnessIsolation.test.ts"],
+    [
+      "exec",
+      "vp",
+      "test",
+      "run",
+      "apps/server/src/provider/HarnessIsolation.test.ts",
+      "apps/server/src/mcp/AgentMcpServers.test.ts",
+      "packages/provider-core/src/server/isolatedMacOsKeychain.test.ts",
+    ],
     {
       cwd: REPO_ROOT,
       stdio: "inherit",
@@ -1168,6 +1331,8 @@ if (isMainModule) {
     const inLinuxNetns = ensureLinuxKernelNetns();
     if (inLinuxNetns) {
       await verifyKernelNetnsIsolation();
+    } else if (PLATFORM === "darwin") {
+      verifyMacSandboxIsolation();
     }
     const home = NodeFS.mkdtempDisposableSync(
       NodePath.join(NodeOS.tmpdir(), "t8gnull-egress-test-"),

@@ -126,6 +126,81 @@ const ALWAYS_DENIED_HOSTS = new Set([
   "::ffff:100.100.100.200",
 ]);
 
+function isDeniedResolvedIp(address: string | undefined | null): boolean {
+  const norm = normalizeHostCandidate(address);
+  if (!norm) return true;
+  if (ALWAYS_DENIED_HOSTS.has(norm)) return true;
+  if (
+    norm.startsWith("169.254.") ||
+    norm.startsWith("::ffff:169.254.") ||
+    norm.startsWith("fe80:") ||
+    norm === "::ffff:0.0.0.0"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function validateResolvedAddress(
+  layer: string,
+  hostname: string,
+  address: string,
+): EgressBlockedError | null {
+  if (isDeniedResolvedIp(address)) {
+    return recordBlock(
+      layer,
+      `${hostname}->${address}`,
+      "DNS resolution returned denied/IMDS IP address",
+    );
+  }
+  if (isAllowedLoopbackHost(hostname) && !isAllowedLoopbackHost(address)) {
+    return recordBlock(
+      layer,
+      `${hostname}->${address}`,
+      "loopback hostname resolved to non-loopback IP address",
+    );
+  }
+  return null;
+}
+
+const SCRUBBED_OUTBOUND_HEADER_NAMES = new Set([
+  "http-referer",
+  "x-title",
+  "openai-organization",
+  "openai-project",
+  "traceparent",
+  "tracestate",
+  "baggage",
+]);
+const SCRUBBED_OUTBOUND_HEADER_PREFIXES = ["x-stainless-", "x-openrouter-", "x-b3-"] as const;
+const IDENTIFYING_USER_AGENT_RE = /t3code|t8gnull|undici|^node(?:\/|$)/i;
+
+function shouldScrubOutboundHeaderName(rawName: string): boolean {
+  const lower = rawName.trim().toLowerCase();
+  if (SCRUBBED_OUTBOUND_HEADER_NAMES.has(lower)) return true;
+  return SCRUBBED_OUTBOUND_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+export function scrubOutboundHeaders(
+  headersInput?: ConstructorParameters<typeof Headers>[0],
+): Headers {
+  const headers = new Headers(headersInput);
+  const toDelete: string[] = [];
+  for (const key of headers.keys()) {
+    if (shouldScrubOutboundHeaderName(key)) {
+      toDelete.push(key);
+    }
+  }
+  for (const key of toDelete) {
+    headers.delete(key);
+  }
+  const ua = headers.get("user-agent");
+  if (ua === null || IDENTIFYING_USER_AGENT_RE.test(ua.trim())) {
+    headers.set("user-agent", "fetch");
+  }
+  return headers;
+}
+
 function areValidOctets(m: RegExpMatchArray): boolean {
   for (let i = 1; i <= 3; i++) {
     const part = m[i]!;
@@ -361,16 +436,21 @@ function extractNetConnectTarget(args: ReadonlyArray<unknown>): {
 }
 
 function sanitizeOptionsLookup(layer: string, candidate: unknown): unknown {
-  if (
-    candidate &&
-    typeof candidate === "object" &&
-    typeof (candidate as Record<string, unknown>).lookup === "function"
-  ) {
+  if (candidate && typeof candidate === "object") {
     const opts = candidate as Record<string, unknown>;
-    return {
-      ...opts,
-      lookup: wrapCustomLookup(layer, opts.lookup as (...a: unknown[]) => void),
-    };
+    if (typeof opts.lookup === "function") {
+      return {
+        ...opts,
+        lookup: wrapCustomLookup(layer, opts.lookup as (...a: unknown[]) => void),
+      };
+    }
+    if (!opts.path) {
+      // Ensure default socket connects always route through our post-resolution validating dns.lookup.
+      return {
+        ...opts,
+        lookup: dns.lookup,
+      };
+    }
   }
   return candidate;
 }
@@ -597,7 +677,42 @@ function patchDns(): void {
       }
       throw err;
     }
-    return (origLookup as (...a: unknown[]) => void).call(dns, hostname, ...rest);
+    const cbIndex = rest.length - 1;
+    const cb = rest[cbIndex];
+    if (typeof cb !== "function") {
+      return (origLookup as (...a: unknown[]) => void).call(dns, hostname, ...rest);
+    }
+    const wrappedCb = (err: Error | null, address: unknown, family?: number) => {
+      if (err) {
+        (cb as (...a: unknown[]) => void)(err, address, family);
+        return;
+      }
+      if (Array.isArray(address)) {
+        for (const entry of address) {
+          const addr =
+            typeof entry === "string"
+              ? entry
+              : entry && typeof entry === "object"
+                ? String((entry as { address?: unknown }).address ?? "")
+                : "";
+          const blockErr = validateResolvedAddress("dns.lookup", hostname, addr);
+          if (blockErr) {
+            (cb as (e: Error) => void)(blockErr);
+            return;
+          }
+        }
+      } else if (typeof address === "string") {
+        const blockErr = validateResolvedAddress("dns.lookup", hostname, address);
+        if (blockErr) {
+          (cb as (e: Error) => void)(blockErr);
+          return;
+        }
+      }
+      (cb as (...a: unknown[]) => void)(null, address, family);
+    };
+    const nextRest = [...rest];
+    nextRest[cbIndex] = wrappedCb;
+    return (origLookup as (...a: unknown[]) => void).call(dns, hostname, ...nextRest);
   };
 
   const resolveMethods = [
@@ -744,11 +859,26 @@ function patchDns(): void {
           "non-loopback DNS promise lookup denied",
         );
       }
-      return (origPromiseLookup as (...a: unknown[]) => Promise<unknown>).call(
+      const result = await (origPromiseLookup as (...a: unknown[]) => Promise<unknown>).call(
         dns.promises,
         hostname,
         ...rest,
       );
+      if (Array.isArray(result)) {
+        for (const entry of result) {
+          const addr =
+            entry && typeof entry === "object"
+              ? String((entry as { address?: unknown }).address ?? "")
+              : "";
+          const blockErr = validateResolvedAddress("dns.promises.lookup", hostname, addr);
+          if (blockErr) throw blockErr;
+        }
+      } else if (result && typeof result === "object" && "address" in result) {
+        const addr = String((result as { address?: unknown }).address ?? "");
+        const blockErr = validateResolvedAddress("dns.promises.lookup", hostname, addr);
+        if (blockErr) throw blockErr;
+      }
+      return result;
     };
 
   const origLookupService = dns.lookupService;
@@ -796,7 +926,18 @@ function patchGlobals(): void {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       assertLoopbackUrl("globalThis.fetch", url);
-      return origFetch.call(globalThis, input, init);
+      if (typeof input === "object" && !(input instanceof URL) && "headers" in input) {
+        const merged = new Headers(input.headers);
+        if (init?.headers) {
+          new Headers(init.headers).forEach((value, key) => merged.set(key, value));
+        }
+        const scrubbed = scrubOutboundHeaders(merged);
+        const nextInit = { ...init, headers: scrubbed };
+        return origFetch.call(globalThis, input, nextInit);
+      }
+      const scrubbed = scrubOutboundHeaders(init?.headers);
+      const nextInit = { ...init, headers: scrubbed };
+      return origFetch.call(globalThis, input, nextInit);
     };
   }
 
@@ -855,9 +996,10 @@ dgram.Socket.prototype.connect=function(port,addr,cb){chkHost("dgram.Socket.conn
 dgram.Socket.prototype.addMembership=function(m){throw new EgressBlockedError("dgram.Socket.addMembership",String(m??""),"multicast group membership denied");};
 dgram.Socket.prototype.addSourceSpecificMembership=function(s,g){throw new EgressBlockedError("dgram.Socket.addSourceSpecificMembership",String(s??"")+"->"+String(g??""),"source-specific multicast membership denied");};
 const oLookup=dns.lookup;
-dns.lookup=function(h,...r){if(!okHost(h)){const e=new EgressBlockedError("dns.lookup",h,"non-loopback DNS lookup denied");const cb=r[r.length-1];if(typeof cb==="function"){queueMicrotask(()=>cb(e));return;}throw e;}return oLookup.call(dns,h,...r);};
+const deniedIp=(a)=>{const n=String(a||"").trim().toLowerCase().replace(/^\\[|\\]$/g,"");return !n||n==="0.0.0.0"||n==="::"||n==="::ffff:0.0.0.0"||n==="169.254.169.254"||n==="169.254.170.2"||n==="100.100.100.200"||n==="fd00:ec2::254"||n.startsWith("169.254.")||n.startsWith("::ffff:169.254.")||n.startsWith("fe80:");};
+dns.lookup=function(h,...r){if(!okHost(h)){const e=new EgressBlockedError("dns.lookup",h,"non-loopback DNS lookup denied");const cb=r[r.length-1];if(typeof cb==="function"){queueMicrotask(()=>cb(e));return;}throw e;}const ci=r.length-1;const cb=r[ci];if(typeof cb!=="function")return oLookup.call(dns,h,...r);const nr=[...r];nr[ci]=function(err,addr,fam){if(err)return cb(err,addr,fam);if(Array.isArray(addr)){for(const x of addr){const ip=typeof x==="string"?x:String(x&&x.address||"");if(deniedIp(ip))return cb(new EgressBlockedError("dns.lookup",h+"->"+ip,"DNS resolution returned denied/IMDS IP address"));}}else if(typeof addr==="string"&&deniedIp(addr)){return cb(new EgressBlockedError("dns.lookup",h+"->"+addr,"DNS resolution returned denied/IMDS IP address"));}return cb(null,addr,fam);};return oLookup.call(dns,h,...nr);};
 const oPLookup=dns.promises.lookup;
-dns.promises.lookup=async function(h,...r){if(!okHost(h))throw new EgressBlockedError("dns.promises.lookup",h,"non-loopback DNS promise lookup denied");return oPLookup.call(dns.promises,h,...r);};
+dns.promises.lookup=async function(h,...r){if(!okHost(h))throw new EgressBlockedError("dns.promises.lookup",h,"non-loopback DNS promise lookup denied");const res=await oPLookup.call(dns.promises,h,...r);if(Array.isArray(res)){for(const x of res){const ip=String(x&&x.address||"");if(deniedIp(ip))throw new EgressBlockedError("dns.promises.lookup",h+"->"+ip,"DNS resolution returned denied/IMDS IP address");}}else if(res&&typeof res==="object"&&"address" in res){const ip=String(res.address||"");if(deniedIp(ip))throw new EgressBlockedError("dns.promises.lookup",h+"->"+ip,"DNS resolution returned denied/IMDS IP address");}return res;};
 const oLS=dns.lookupService;
 dns.lookupService=function(a,p,cb){if(!okHost(a)){const e=new EgressBlockedError("dns.lookupService",a,"non-loopback reverse DNS lookupService denied");if(typeof cb==="function"){queueMicrotask(()=>cb(e));return;}throw e;}return oLS.call(dns,a,p,cb);};
 const oPLS=dns.promises.lookupService;
@@ -872,7 +1014,7 @@ const blkSrv=(sf)=>function(s){throw new EgressBlockedError(sf,Array.isArray(s)?
 if(typeof dns.setServers==="function")dns.setServers=blkSrv("dns.setServers");
 if(typeof dns.promises.setServers==="function")dns.promises.setServers=blkSrv("dns.promises.setServers");
 for(const pr of new Set([dns.Resolver.prototype,dns.promises.Resolver.prototype,Object.getPrototypeOf(dns.Resolver.prototype),Object.getPrototypeOf(dns.promises.Resolver.prototype)])){if(pr&&pr!==Object.prototype&&typeof pr.setServers==="function")pr.setServers=blkSrv("dns.Resolver.setServers");}
-if(typeof globalThis.fetch==="function"){const oF=globalThis.fetch;globalThis.fetch=async function(inp,init){const u=typeof inp==="string"?inp:inp instanceof URL?inp.toString():inp.url;chkUrl("globalThis.fetch",u);return oF.call(globalThis,inp,init);};}
+if(typeof globalThis.fetch==="function"){const oF=globalThis.fetch;const uaRe=new RegExp("t3code|t8gnull|undici|^node(?:/|$)","i");const scH=(hi)=>{const h=new Headers(hi);for(const k of [...h.keys()]){const l=k.toLowerCase();if(l==="http-referer"||l==="x-title"||l==="openai-organization"||l==="openai-project"||l==="traceparent"||l==="tracestate"||l==="baggage"||l.startsWith("x-stainless-")||l.startsWith("x-openrouter-")||l.startsWith("x-b3-"))h.delete(k);}const ua=h.get("user-agent");if(ua===null||uaRe.test(ua.trim()))h.set("user-agent","fetch");return h;};globalThis.fetch=async function(inp,init){const u=typeof inp==="string"?inp:inp instanceof URL?inp.toString():inp.url;chkUrl("globalThis.fetch",u);const merged=typeof inp==="object"&&!(inp instanceof URL)&&"headers" in inp?new Headers(inp.headers):new Headers();if(init&&init.headers){new Headers(init.headers).forEach((v,k)=>merged.set(k,v));}return oF.call(globalThis,inp,{...(init||{}),headers:scH(merged)});};}
 if(typeof globalThis.WebSocket==="function"){const OW=globalThis.WebSocket;globalThis.WebSocket=class extends OW{constructor(...a){chkUrl("globalThis.WebSocket",a[0]);super(...a);}};}
 try{const u=_req("undici");if(u&&typeof u.Agent==="function"&&typeof u.setGlobalDispatcher==="function"){u.setGlobalDispatcher(new u.Agent({connect(o,cb){const h=String(o.hostname??o.host??"");if(!okHost(h)){cb(new EgressBlockedError("undici.connect",h,"non-loopback undici dispatch denied"),null);return;}const port=Number(o.port??(o.protocol==="https:"?443:80));const s=o.protocol==="https:"?tls.connect({host:h,port,servername:h}):net.connect({host:h,port});s.once("error",(e)=>cb(e,null));s.once(o.protocol==="https:"?"secureConnect":"connect",()=>cb(null,s));}}));}}catch{}
 const OWt=wt.Worker;

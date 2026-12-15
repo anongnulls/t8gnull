@@ -118,6 +118,11 @@ describe("resolveOnboardingProviderLoginCommand", () => {
     };
     expect(
       resolveOnboardingProviderLoginCommand(isolatedClaude, DEFAULT_SERVER_SETTINGS, "darwin"),
+    ).toBe(
+      "HOME=/tmp/example/.t8gnull/providers/claude/home CLAUDE_CONFIG_DIR=/tmp/example/.t8gnull/providers/claude claude auth login",
+    );
+    expect(
+      resolveOnboardingProviderLoginCommand(isolatedClaude, DEFAULT_SERVER_SETTINGS, "linux"),
     ).toBe("CLAUDE_CONFIG_DIR=/tmp/example/.t8gnull/providers/claude claude auth login");
 
     const spacedClaude: ServerProvider = {
@@ -129,7 +134,9 @@ describe("resolveOnboardingProviderLoginCommand", () => {
     };
     expect(
       resolveOnboardingProviderLoginCommand(spacedClaude, DEFAULT_SERVER_SETTINGS, "darwin"),
-    ).toBe(`CLAUDE_CONFIG_DIR='/tmp/my app'"'"'s dir/.t8gnull/providers/claude' claude auth login`);
+    ).toBe(
+      `HOME='/tmp/my app'"'"'s dir/.t8gnull/providers/claude/home' CLAUDE_CONFIG_DIR='/tmp/my app'"'"'s dir/.t8gnull/providers/claude' claude auth login`,
+    );
 
     const shadowCodex: ServerProvider = {
       ...readyCodex,

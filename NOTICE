@@ -24,8 +24,11 @@ governed by their own licenses and terms, including:
   stripped. Locally built .app bundles that include node_modules are strictly
   for personal local use and are NOT redistributable.
 - Electron / Chromium (MIT / BSD-3-Clause, including dynamically linked
-  LGPL-2.1-or-later libffmpeg.dylib; see LICENSE.electron.txt and
-  LICENSES.chromium.html in local Electron builds).
+  LGPL-2.1-or-later libffmpeg.dylib / libffmpeg.so / ffmpeg.dll; see
+  LICENSE-FFMPEG, FFMPEG-SOURCE.md for LGPL-2.1 §6 source availability and
+  dynamic relinking instructions, LICENSE.electron.txt, and
+  LICENSES.chromium.html in local Electron builds). Locally built Electron
+  desktop artifacts carry SPDX license expression "MIT AND LGPL-2.1-or-later".
 - Node.js runtime helper (MIT; see NODE_LICENSE.txt).
 
 2. Apache-2.0 & Third-Party Attribution Propagation
@@ -33,10 +36,20 @@ governed by their own licenses and terms, including:
 - @pierre/words and @pierre/wat-tools (Apache-2.0):
   Copyright 2025 Pierre Computer Company.
   Built locally from vendored sources under apps/web/deps/words.
+  Embedded runtime tables include WHATWG HTML entities (CC-BY-4.0), Unicode
+  EastAsianWidth (Unicode-3.0), and STIX Two Math metrics (SIL OFL 1.1).
+- @pierre/diffs@1.7.0-beta.4 (Apache-2.0, Apache-2.0 §4(b) Modification Notice):
+  Copyright 2025 Pierre Computer Company.
+  Modified via patches/@pierre__diffs@1.7.0-beta.4.patch (editor font
+  re-measurement, mouse-drag selection, and patch parsing adjustments);
+  prominent change notices appear at the top of each modified JS/d.ts file.
+- Hyprland Wayland protocol specifications (BSD-3-Clause):
+  Copyright © 2022 Vaxry; Copyright © 2025 WhySoBad.
+  Vendored under native/hyprland-snap-shot/protocols/ with verbatim LICENSE.
 - Additional third-party license texts, weak-copyleft source availability
-  pointers (including MPL-2.0 dev tool lightningcss and SIL OFL 1.1 font
-  notices), and provider Terms of Service boundaries are listed in
-  THIRD_PARTY_LICENSES.txt.
+  pointers (including MPL-2.0 dev tool lightningcss, LGPL-2.1-or-later FFmpeg,
+  and SIL OFL 1.1 font notices), and provider Terms of Service boundaries are
+  listed in THIRD_PARTY_LICENSES.txt.
 
 3. OAuth Credentials & Provider Boundaries
 ------------------------------------------

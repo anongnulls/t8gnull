@@ -1047,7 +1047,55 @@ export const TERMINAL_PALETTES = {
   ],
 } as const;
 
-function xtermColor(index: number, palette: ReadonlyArray<string>): string {
+export const MONOCHROME_TERMINAL_PALETTES = {
+  dark: [
+    "#0d0d0d",
+    "#ffffff",
+    "#ebebeb",
+    "#b0b0b0",
+    "#ebebeb",
+    "#b0b0b0",
+    "#ebebeb",
+    "#ebebeb",
+    "#787878",
+    "#ffffff",
+    "#ffffff",
+    "#ebebeb",
+    "#ffffff",
+    "#ebebeb",
+    "#ffffff",
+    "#ffffff",
+  ],
+  light: [
+    "#141414",
+    "#000000",
+    "#141414",
+    "#525252",
+    "#141414",
+    "#525252",
+    "#141414",
+    "#525252",
+    "#737373",
+    "#000000",
+    "#000000",
+    "#141414",
+    "#000000",
+    "#141414",
+    "#000000",
+    "#737373",
+  ],
+} as const;
+
+function desaturateCssColor(color: string | undefined): string | undefined {
+  if (color === undefined) return undefined;
+  const rgb = parseCssColor(color);
+  if (rgb === undefined) return color;
+  if (rgb[0] === rgb[1] && rgb[1] === rgb[2]) return color;
+  const gray = Math.max(0, Math.min(255, Math.round(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2])));
+  return `rgb(${gray},${gray},${gray})`;
+}
+
+function xtermColor(index: number, palette: ReadonlyArray<string>, monochrome: boolean): string {
   if (index < 16) return palette[index]!;
   if (index >= 232) {
     const level = 8 + (index - 232) * 10;
@@ -1055,19 +1103,22 @@ function xtermColor(index: number, palette: ReadonlyArray<string>): string {
   }
   const cube = index - 16;
   const channel = (value: number) => (value === 0 ? 0 : 55 + value * 40);
-  return `rgb(${channel(Math.floor(cube / 36))},${channel(Math.floor(cube / 6) % 6)},${channel(cube % 6)})`;
+  const raw = `rgb(${channel(Math.floor(cube / 36))},${channel(Math.floor(cube / 6) % 6)},${channel(cube % 6)})`;
+  return monochrome ? (desaturateCssColor(raw) ?? raw) : raw;
 }
 
 function resolveColor(
   code: string,
   base: number,
   palette: ReadonlyArray<string>,
+  monochrome: boolean,
 ): string | undefined {
   const parts = code.split(";").map(Number);
   const head = parts[0]!;
   if (head === base + 8) {
-    if (parts[1] === 5) return xtermColor(parts[2]!, palette);
-    return `rgb(${parts[2]},${parts[3]},${parts[4]})`;
+    if (parts[1] === 5) return xtermColor(parts[2]!, palette, monochrome);
+    const raw = `rgb(${parts[2]},${parts[3]},${parts[4]})`;
+    return monochrome ? desaturateCssColor(raw) : raw;
   }
   if (head >= base && head <= base + 7) return palette[head - base];
   if (head >= base + 60 && head <= base + 67) return palette[head - base - 52];
@@ -1099,11 +1150,16 @@ function contrastRatio(a: Rgb, b: Rgb): number {
   return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
 }
 
-function spanStyle(pen: string, palette: ReadonlyArray<string>): TerminalSpanStyle | null {
+function spanStyle(
+  pen: string,
+  palette: ReadonlyArray<string>,
+  monochrome: boolean,
+): TerminalSpanStyle | null {
   if (pen === "") return null;
   const attributes = parsePen(pen);
-  let color = attributes.fg === "" ? undefined : resolveColor(attributes.fg, 30, palette);
-  let backgroundColor = attributes.bg === "" ? undefined : resolveColor(attributes.bg, 40, palette);
+  let color = attributes.fg === "" ? undefined : resolveColor(attributes.fg, 30, palette, monochrome);
+  let backgroundColor =
+    attributes.bg === "" ? undefined : resolveColor(attributes.bg, 40, palette, monochrome);
   if (attributes.inverse) {
     [color, backgroundColor] = [backgroundColor, color ?? palette[7]];
   }
@@ -1115,7 +1171,7 @@ function spanStyle(pen: string, palette: ReadonlyArray<string>): TerminalSpanSty
       background !== undefined &&
       (foreground === undefined || contrastRatio(foreground, background) < 3)
     ) {
-      color = luminance(background) > 0.3 ? "#1f2328" : "#ffffff";
+      color = luminance(background) > 0.3 ? (monochrome ? "#000000" : "#1f2328") : "#ffffff";
     }
   }
   const textDecorationLine = attributes.underline
@@ -1140,7 +1196,9 @@ export function terminalOutputSpans(
   text: string,
   palette: ReadonlyArray<string>,
   maxSpans = 2_000,
+  options?: { readonly monochrome?: boolean },
 ): ReadonlyArray<TerminalSpan> {
+  const monochrome = options?.monochrome === true;
   const spans: Array<TerminalSpan> = [];
   const styles = new Map<string, TerminalSpanStyle | null>();
   let pen = "";
@@ -1149,7 +1207,7 @@ export function terminalOutputSpans(
     if (end <= cursor) return;
     let style = styles.get(pen);
     if (style === undefined) {
-      style = spanStyle(pen, palette);
+      style = spanStyle(pen, palette, monochrome);
       styles.set(pen, style);
     }
     spans.push({ text: text.slice(cursor, end), style });

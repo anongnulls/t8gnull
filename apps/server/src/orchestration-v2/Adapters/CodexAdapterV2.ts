@@ -7,6 +7,10 @@ import {
   revertCodexThreadFromKnownTurns,
 } from "../../provider/CodexThreadRevert.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
+import {
+  buildIsolatedStdioMcpEnv,
+  resolveForkBaseDir,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import { repeatsAttachmentPrompt } from "./promptSuggestion.ts";
 import {
@@ -1850,6 +1854,10 @@ function codexThreadRuntimeParams(input: {
 function codexUserMcpServers(
   servers: ReadonlyArray<ResolvedMcpServer>,
 ): Record<string, Schema.Json> {
+  const hostEnv = HostProcess.Environment.defaultValue();
+  const hostHome = HostProcess.HomeDirectory.defaultValue();
+  const platform = HostProcess.Platform.defaultValue();
+  const baseDir = resolveForkBaseDir(hostEnv, hostHome);
   return Object.fromEntries(
     servers.map((server) => [
       `mcp_servers.${server.name}`,
@@ -1857,7 +1865,13 @@ function codexUserMcpServers(
         ? {
             command: server.transport.command,
             args: [...server.transport.args],
-            env: mcpServerVariableRecord(server.transport.env),
+            env: buildIsolatedStdioMcpEnv(
+              baseDir,
+              server.name,
+              mcpServerVariableRecord(server.transport.env),
+              hostEnv,
+              platform,
+            ),
           }
         : {
             url: server.transport.url,

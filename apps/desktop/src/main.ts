@@ -1,5 +1,7 @@
+import { applyT8gnullEnvAdapter } from "@t3tools/shared/brand";
 import { installEgressFirewall } from "@t3tools/shared/security/egressFirewall";
 
+applyT8gnullEnvAdapter();
 installEgressFirewall();
 
 import * as MacPermissions from "./permissions/MacPermissions.ts";

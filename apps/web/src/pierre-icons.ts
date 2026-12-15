@@ -16,11 +16,11 @@ export interface PierreIconResolution {
 const PIERRE_ICON_SPRITE_ID = "t3code-pierre-file-icon-sprite";
 
 const DOCUMENT_ICON_COLORS: Readonly<Record<string, string>> = {
-  "t3-file-icon-pdf": "light-dark(#141414, #ebebeb)",
-  "t3-file-icon-word": "light-dark(#525252, #b0b0b0)",
-  "t3-file-icon-spreadsheet": "light-dark(#525252, #b0b0b0)",
-  "t3-file-icon-slides": "light-dark(#525252, #b0b0b0)",
-  "t3-file-icon-epub": "light-dark(#737373, #787878)",
+  "t3-file-icon-pdf": "var(--gnull-doc-icon-pdf, light-dark(#dc2626, #f87171))",
+  "t3-file-icon-word": "var(--gnull-doc-icon-word, light-dark(#2563eb, #60a5fa))",
+  "t3-file-icon-spreadsheet": "var(--gnull-doc-icon-sheet, light-dark(#16a34a, #4ade80))",
+  "t3-file-icon-slides": "var(--gnull-doc-icon-slides, light-dark(#ea580c, #fb923c))",
+  "t3-file-icon-epub": "var(--gnull-doc-icon-epub, light-dark(#7c3aed, #a78bfa))",
 };
 
 const T3_FILE_ICON_SPRITE = `

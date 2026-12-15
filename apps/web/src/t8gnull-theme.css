@@ -1252,16 +1252,81 @@ html[data-theme-id="t8gnull"]:not([data-theme-id=""]) .composer-chip-selected {
     [data-provider-package-icon],
     [data-mcp-server-icon],
     [data-project-favicon],
-    [data-preview-favicon]
+    [data-preview-favicon],
+    [data-project-emoji],
+    [data-project-icon],
+    [data-project-icon-swatch],
+    [data-snapshot-app-icon],
+    [data-pr-label],
+    [data-slot="avatar"],
+    [data-provider-accent-picker],
+    [data-provider-accent-swatch],
+    [data-pierre-icon]
   ),
 html[data-theme-id="t8gnull"]:not([data-theme-id=""])
   :is(
     [data-provider-package-icon],
     [data-mcp-server-icon],
     [data-project-favicon],
-    [data-preview-favicon]
+    [data-preview-favicon],
+    [data-project-emoji],
+    [data-project-icon],
+    [data-project-icon-swatch],
+    [data-snapshot-app-icon],
+    [data-pr-label],
+    [data-slot="avatar"],
+    [data-provider-accent-picker],
+    [data-provider-accent-swatch],
+    [data-pierre-icon]
   ) {
   filter: grayscale(1);
+}
+
+:root:not([data-theme-id]),
+html[data-theme-id="t8gnull"]:not([data-theme-id=""]) {
+  --gnull-usage-bar-color: var(--gnull-fg-strong);
+  --gnull-usage-provider-codex: var(--contrast-foreground);
+  --gnull-usage-provider-claude: color-mix(in oklab, var(--contrast-foreground) 88%, var(--background));
+  --gnull-usage-provider-grok: color-mix(in oklab, var(--contrast-foreground) 72%, var(--background));
+  --gnull-usage-provider-cursor: #8b8b8b;
+  --gnull-usage-provider-opencode: color-mix(in oklab, var(--contrast-foreground) 64%, var(--background));
+  --gnull-usage-provider-antigravity: color-mix(in oklab, var(--contrast-foreground) 56%, var(--background));
+  --gnull-usage-provider-pi: color-mix(in oklab, var(--contrast-foreground) 80%, var(--background));
+  --gnull-usage-provider-muse: color-mix(in oklab, var(--contrast-foreground) 48%, var(--background));
+  --gnull-doc-icon-pdf: light-dark(#141414, #ebebeb);
+  --gnull-doc-icon-word: light-dark(#525252, #b0b0b0);
+  --gnull-doc-icon-sheet: light-dark(#525252, #b0b0b0);
+  --gnull-doc-icon-slides: light-dark(#525252, #b0b0b0);
+  --gnull-doc-icon-epub: light-dark(#737373, #787878);
+}
+
+:root:not([data-theme-id]) [data-account-chip],
+html[data-theme-id="t8gnull"]:not([data-theme-id=""]) [data-account-chip] {
+  background-color: var(--gnull-pill-bg) !important;
+  color: var(--gnull-fg-strong) !important;
+}
+
+:root:not([data-theme-id]) [data-pdf-text-layer] ::selection,
+html[data-theme-id="t8gnull"]:not([data-theme-id=""]) [data-pdf-text-layer] ::selection {
+  background: rgba(128, 128, 128, 0.35) !important;
+}
+
+:root:not([data-theme-id]) [data-pdf-text-layer] .pdf-find-match,
+html[data-theme-id="t8gnull"]:not([data-theme-id=""]) [data-pdf-text-layer] .pdf-find-match {
+  background: rgba(128, 128, 128, 0.45) !important;
+}
+
+:root:not([data-theme-id]) .theme-inspector-spotlight-dimmer,
+html[data-theme-id="t8gnull"]:not([data-theme-id=""]) .theme-inspector-spotlight-dimmer {
+  fill: rgba(0, 0, 0, 0.54) !important;
+}
+
+:root:not([data-theme-id]) .composer-tiptap.ProseMirror-focused .composer-chip-range-selected::after,
+html[data-theme-id="t8gnull"]:not([data-theme-id=""])
+  .composer-tiptap.ProseMirror-focused
+  .composer-chip-range-selected::after {
+  background: var(--gnull-fg-strong) !important;
+  opacity: 0.18 !important;
 }
 
 :root:not([data-theme-id]) [data-provider-accent-color],

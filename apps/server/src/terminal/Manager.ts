@@ -97,6 +97,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
+import { isAmbientAuthAllowed, isAmbientAuthEnvKey } from "@t3tools/shared/brand";
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 
 export {
@@ -1869,7 +1870,7 @@ function toSessionKey(threadId: string, terminalId: string): string {
   return `${threadId}\u0000${terminalId}`;
 }
 
-function shouldExcludeTerminalEnvKey(key: string): boolean {
+function shouldExcludeTerminalEnvKey(key: string, allowAmbientAuth: boolean): boolean {
   const normalizedKey = key.toUpperCase();
   if (
     normalizedKey.startsWith("T3CODE_") ||
@@ -1879,6 +1880,9 @@ function shouldExcludeTerminalEnvKey(key: string): boolean {
     return true;
   }
   if (normalizedKey.startsWith("VITE_")) {
+    return true;
+  }
+  if (!allowAmbientAuth && isAmbientAuthEnvKey(key)) {
     return true;
   }
   return TERMINAL_ENV_BLOCKLIST.has(normalizedKey);
@@ -1905,10 +1909,11 @@ function createTerminalSpawnEnv(
 ): NodeJS.ProcessEnv {
   const envName = (key: string) => (platform === "win32" ? key.toUpperCase() : key);
   const unset = new Set(runtimeUnsetEnv.map(envName));
+  const allowAmbientAuth = isAmbientAuthAllowed(baseEnv);
   const spawnEnv: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (shouldExcludeTerminalEnvKey(key)) continue;
+    if (shouldExcludeTerminalEnvKey(key, allowAmbientAuth)) continue;
     if (unset.has(envName(key))) continue;
     if (platform === "win32") {
       const normalizedKey = key.toUpperCase();
@@ -2048,28 +2053,51 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
         Effect.provideService(Path.Path, input.path),
       );
     }
+    const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const hostEnvironment = yield* HostProcess.Environment;
+    const hostHome = yield* HostProcess.HomeDirectory;
+    const baseDir = resolveForkBaseDir(
+      hostEnvironment,
+      hostHome,
+      Option.isSome(serverConfig) ? serverConfig.value.baseDir : undefined,
+    );
+    const isDefault = providerInstanceId === "claudeAgent";
+    const isolatedPaths = resolveIsolatedProviderPaths(
+      baseDir,
+      "claude",
+      providerInstanceId,
+      isDefault,
+    );
+    ensureIsolatedProviderPathsSync(isolatedPaths);
+    const trimmedHome = resolved.HOME?.trim();
+    const effectiveIsolatedHome =
+      trimmedHome && trimmedHome !== hostHome ? trimmedHome : isolatedPaths.homeDir;
+    resolved = {
+      ...resolved,
+      HOME: effectiveIsolatedHome,
+      USERPROFILE: effectiveIsolatedHome,
+      XDG_CONFIG_HOME: resolved.XDG_CONFIG_HOME?.trim() || isolatedPaths.xdgConfigHome,
+      XDG_DATA_HOME: resolved.XDG_DATA_HOME?.trim() || isolatedPaths.xdgDataHome,
+      XDG_STATE_HOME: resolved.XDG_STATE_HOME?.trim() || isolatedPaths.xdgStateHome,
+      XDG_CACHE_HOME: resolved.XDG_CACHE_HOME?.trim() || isolatedPaths.xdgCacheHome,
+      CLAUDE_CONFIG_DIR: resolved.CLAUDE_CONFIG_DIR?.trim() || isolatedPaths.rootDir,
+    };
     const platform = yield* HostProcess.Platform;
     if (platform === "darwin") {
-      const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-      const baseDir = resolveForkBaseDir(
-        yield* HostProcess.Environment,
-        yield* HostProcess.HomeDirectory,
-        Option.isSome(serverConfig) ? serverConfig.value.baseDir : undefined,
-      );
-      const isDefault = providerInstanceId === "claudeAgent";
-      const isolatedPaths = resolveIsolatedProviderPaths(
-        baseDir,
-        "claude",
-        providerInstanceId,
-        isDefault,
-      );
-      ensureIsolatedProviderPathsSync(isolatedPaths);
-      const keychainHome = resolved.HOME?.trim() || isolatedPaths.homeDir;
-      ensureIsolatedMacOsKeychainSync(keychainHome, {
-        platform,
-        forceUnlock: true,
-        createHomeDir: true,
-      });
+      if (
+        !ensureIsolatedMacOsKeychainSync(effectiveIsolatedHome, {
+          platform,
+          forceUnlock: true,
+          createHomeDir: true,
+        })
+      ) {
+        return yield* new TerminalProviderEnvironmentError({
+          providerInstanceId,
+          cause: new Error(
+            "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+          ),
+        });
+      }
     }
   }
   if (vendorCli) {

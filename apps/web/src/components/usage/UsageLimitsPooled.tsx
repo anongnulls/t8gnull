@@ -67,6 +67,7 @@ function AccountChip({ email }: { readonly email: string }) {
   return (
     <span
       role="img"
+      data-account-chip
       aria-label={gt`Account ${{ initials: accountInitials(email) }}`}
       className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-3xs leading-none font-semibold"
       style={{ backgroundColor: `oklch(0.85 0.08 ${hue})`, color: `oklch(0.35 0.1 ${hue})` }}
@@ -414,7 +415,7 @@ function SegmentTriggers({
             <div
               aria-hidden
               className="absolute inset-y-0 left-0 rounded-md opacity-35"
-              style={{ width: `${remaining}%`, backgroundColor: color }}
+              style={{ width: `${remaining}%`, backgroundColor: `var(--gnull-usage-bar-color, ${color})` }}
             />
             {remaining < 100 && reset && refillPercent > 0 ? (
               <div
@@ -423,7 +424,7 @@ function SegmentTriggers({
                 style={{
                   width: `${Math.min(100 - remaining, refillPercent)}%`,
                   // A bare 45° gradient repeats every 5√2px, so some stripes rasterize thinner; a whole-pixel tile doesn't.
-                  backgroundImage: `repeating-linear-gradient(135deg, transparent 0 1px, ${color} 1px 2px, transparent 2px 50%)`,
+                  backgroundImage: `repeating-linear-gradient(135deg, transparent 0 1px, var(--gnull-usage-bar-color, ${color}) 1px 2px, transparent 2px 50%)`,
                   backgroundSize: "7px 7px",
                 }}
               />
@@ -511,7 +512,7 @@ function LegendRow({
         <span
           aria-hidden
           className="absolute inset-0 rounded-sm opacity-35"
-          style={{ backgroundColor: color }}
+          style={{ backgroundColor: `var(--gnull-usage-bar-color, ${color})` }}
         />
         <span className="sr-only">{`${gt`Segment`} `}</span>
         <span className="relative">{index}</span>

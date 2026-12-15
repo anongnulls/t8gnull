@@ -42,6 +42,11 @@ import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import { parseGrepOutput } from "@t3tools/shared/grepOutput";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { buildBareChildEnv } from "@t3tools/shared/brand";
+import {
+  buildIsolatedStdioMcpEnv,
+  resolveForkBaseDir,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { modelSelectionsEqual, trimMessageText } from "@t3tools/shared/model";
 import { looksLikeInterimNarration } from "@t3tools/shared/orchestrationV2Timeline";
@@ -1240,16 +1245,25 @@ function acpUserMcpServers(
   servers: ReadonlyArray<ResolvedMcpServer>,
   resolveCommand: (server: string, command: string) => string,
 ): ReadonlyArray<EffectAcpSchema.McpServer> {
+  const hostEnv = HostProcess.Environment.defaultValue();
+  const hostHome = HostProcess.HomeDirectory.defaultValue();
+  const platform = HostProcess.Platform.defaultValue();
+  const baseDir = resolveForkBaseDir(hostEnv, hostHome);
   return servers.map((server) =>
     server.transport.type === "stdio"
       ? {
-          // Untyped like T3's own entry: the shape every ACP version accepts.
           name: server.name,
           command: resolveCommand(server.name, server.transport.command),
           args: [...server.transport.args],
-          env: Object.entries(mcpServerVariableRecord(server.transport.env)).map(
-            ([name, value]) => ({ name, value }),
-          ),
+          env: Object.entries(
+            buildIsolatedStdioMcpEnv(
+              baseDir,
+              server.name,
+              mcpServerVariableRecord(server.transport.env),
+              hostEnv,
+              platform,
+            ),
+          ).map(([name, value]) => ({ name, value })),
         }
       : {
           type: "http" as const,
@@ -2688,7 +2702,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
       ({ name, command, env }) =>
         Effect.promise(async () => {
           try {
-            const environment = { ...hostEnvironment, ...mcpServerVariableRecord(env) };
+            const environment = {
+              ...buildBareChildEnv(hostEnvironment, {
+                platform: hostPlatform,
+                allowAmbientAuth: false,
+              }),
+              ...mcpServerVariableRecord(env),
+            };
             return [
               name,
               (await resolveExecutable(command, hostPlatform, environment)) ?? command,

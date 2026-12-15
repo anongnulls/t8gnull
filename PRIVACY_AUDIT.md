@@ -48,7 +48,7 @@ The fork removes the mobile clients, hosted relay and issue tracker packages. [C
 
 The web build compiles a terminal parser from the [pinned source revision](native/libghostty-vt/VERSION) and a Markdown parser from [local source](apps/web/deps/words/). After installing dependencies, run `pnpm --dir apps/web build:wasm`. The [terminal builder](apps/web/scripts/build-libghostty-wasm.mjs) checks the expected hashes of `ghostty-vt.wasm` and `ghostty-write-pty.wasm` under `apps/web/src/terminal/ghostty/generated/`. Run `node scripts/build-pierre-words.ts --verify` to check `apps/web/deps/words/dist/words.wasm` and related outputs. These checks cover specific files.
 
-The path, dependency, and host rules live in [strip-manifest.json](strip-manifest.json), and fork-owned files are listed in [fork-stubs-manifest.json](fork-stubs-manifest.json). Inspect the full source diff from the recorded upstream baseline in [gnull-contract.json](gnull-contract.json) with `git diff --stat 4a68c84103da3859d8b363a009216590b1b795ed..HEAD`.
+The path, dependency, and host rules live in [strip-manifest.json](strip-manifest.json), and fork-owned files are listed in [fork-stubs-manifest.json](fork-stubs-manifest.json). Under `scrubbed-baseline` history mode (`gnull-contract.json`), raw upstream commit objects are intentionally omitted from `.git/objects`; to inspect the full tree difference against the recorded upstream baseline (`v0.1.15`, `4a68c84103da3859d8b363a009216590b1b795ed`), clone the upstream repo into a separate temporary directory and compare trees with `diff -ru --exclude=.git <upstream-dir> .`.
 
 ## Running the local checks
 

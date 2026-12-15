@@ -3,6 +3,7 @@ import type { DesktopBridge } from "@t3tools/contracts";
 import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
 import * as Schema from "effect/Schema";
 import { useSyncExternalStore } from "react";
+import { isMonochromeTheme } from "../lib/isMonochromeTheme";
 import {
   applyThemePalette,
   CUSTOM_THEMES_STORAGE_KEY,
@@ -513,6 +514,10 @@ export function useRenderedAppearance() {
     () => null,
   );
   return previewAppearance ?? resolvedTheme;
+}
+
+export function useIsMonochromeTheme(): boolean {
+  return useSyncExternalStore(subscribeRenderedAppearance, () => isMonochromeTheme(), () => true);
 }
 
 export function setTheme(next: Theme): boolean {

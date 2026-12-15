@@ -83,7 +83,7 @@ const USER_FACING_BRAND_LEAKAGE_PATTERNS: ReadonlyArray<PatternSpec> = [
   },
   {
     pattern:
-      /["'`][^"'`\n]*(?:T3's browser|\bthe T3 server\b|This environment's T3 server|T3 server is running as root|not a signalable T3 backend|owns this T3 home|for this T3 home|\bthe T3 home is free|inside a T3 thread|running in a T3 thread|a T3 thread for|imported T3 thread|T3 cannot hold)/,
+      /["'`][^"'`\n]*(?:T3's browser|\bthe T3 server\b|This environment's T3 server|T3 server is running as root|not a signalable T3 backend|owns this T3 home|for this T3 home|\bthe T3 home is free|inside a T3 thread|running in a T3 thread|a T3 thread for|imported T3 thread|T3 cannot hold|Feedback for the T3 team|T3 could not confirm|Restart T3 and retry|separate T3 home|share this T3 home|its T3 home|T3 environment|T3 wakes you|Exact T3 MCP tool|T3's pull request|T3 adds an overridable|T3's MCP gateway|for a T3 tool|agent in T3 thread|T3 Chat|t3code-peer|t3code\/pr-|t3code-pr-|t3_session)/,
     label: "Upstream product name in user-facing message",
   },
   {
@@ -122,6 +122,7 @@ const { strip, files, stubs } = inspectRepository() as {
     bannedDomains: string[];
     devOnlyLockfileAllowlist: string[];
     explicitNetworkActions: Action[];
+    allowedVendorDirs?: string[];
     pinnedBinaryDigests?: Record<string, string>;
     requiredDistNotices?: string[];
   };
@@ -382,6 +383,7 @@ function auditPierreWordsIntegrity(): void {
 const MONOCHROME_HEX_AUDITED_FILES = [
   "apps/web/index.html",
   "apps/web/src/t8gnull-theme.css",
+  "apps/web/src/components/files/pdfViewer.css",
   "apps/web/src/pierre-icons.ts",
   "apps/web/src/components/chat/PierreEntryIcon.tsx",
   "apps/web/src/components/chat/ProviderInstanceIcon.tsx",
@@ -394,7 +396,6 @@ const MONOCHROME_TAILWIND_AUDITED_FILES = [
   "apps/web/src/components/workflows/WorkflowRunFeed.tsx",
   "apps/web/src/components/chat/ThreadAutomationsPanel.tsx",
   "apps/web/src/components/settings/ResourceTelemetryDiagnostics.tsx",
-  "apps/web/src/projectIconColors.ts",
   "apps/web/src/components/PullRequestThreadDialog.tsx",
   "apps/web/src/components/pullRequest/pullRequestPresentation.tsx",
   "apps/web/src/components/pullRequest/pullRequestIcons.tsx",
@@ -413,6 +414,16 @@ function auditDefaultColors(): void {
     ...MONOCHROME_HEX_AUDITED_FILES,
   ]);
   const css = textFile("apps/web/src/t8gnull-theme.css");
+  if (
+    !/\.theme-inspector-spotlight-dimmer\s*\{[^}]*fill:\s*rgba\(0,\s*0,\s*0,/.test(css) ||
+    !/\.composer-chip-range-selected::after\s*\{[^}]*background:\s*var\(--gnull-fg-strong\)/.test(css)
+  ) {
+    findings.push({
+      rule: "monochrome-chroma",
+      file: "apps/web/src/t8gnull-theme.css",
+      detail: "Missing monochrome override for spotlight dimmer or composer chip range selection",
+    });
+  }
   for (const file of targets) {
     const source = textFile(file);
     let active: string = defaultColors(file, source, css);
@@ -452,9 +463,171 @@ function auditDefaultColors(): void {
   }
 }
 
+function auditLegalAndProvenanceGates(): void {
+  // 1. Canonical SPDX MIT root LICENSE + non-empty NOTICE and THIRD_PARTY_LICENSES.txt
+  const licenseText = textFile("LICENSE").replace(/\r\n/g, "\n").trim();
+  const CANONICAL_MIT_BODY = [
+    "Permission is hereby granted, free of charge, to any person obtaining a copy",
+    'of this software and associated documentation files (the "Software"), to deal',
+    "in the Software without restriction, including without limitation the rights",
+    "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
+    "copies of the Software, and to permit persons to whom the Software is",
+    "furnished to do so, subject to the following conditions:",
+    "",
+    "The above copyright notice and this permission notice shall be included in all",
+    "copies or substantial portions of the Software.",
+    "",
+    'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR',
+    "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,",
+    "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE",
+    "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER",
+    "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,",
+    "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE",
+    "SOFTWARE.",
+  ].join("\n");
+  if (!licenseText.startsWith("MIT License\n") || !licenseText.endsWith(CANONICAL_MIT_BODY)) {
+    findings.push({
+      rule: "legal-license",
+      file: "LICENSE",
+      detail: "Root LICENSE does not match canonical SPDX MIT license text",
+    });
+  }
+  for (const noticeFile of ["NOTICE", "THIRD_PARTY_LICENSES.txt"]) {
+    if (!NodeFS.statSync(NodePath.join(REPO_ROOT, noticeFile), { throwIfNoEntry: false })?.size) {
+      findings.push({
+        rule: "legal-notice",
+        file: noticeFile,
+        detail: `Required root notice file is missing or empty: ${noticeFile}`,
+      });
+    }
+  }
+
+  // 2. Every tracked package.json MUST declare `"private": true`
+  for (const file of files) {
+    if (file === "package.json" || file.endsWith("/package.json")) {
+      if (fixture.test(file)) continue;
+      const pkg = JSON.parse(textFile(file)) as { private?: unknown };
+      if (pkg.private !== true) {
+        findings.push({
+          rule: "legal-private-scope",
+          file,
+          detail: 'Workspace package.json must declare "private": true',
+        });
+      }
+    }
+  }
+
+  // 3. Every vendored directory in strip-manifest.json allowedVendorDirs MUST ship LICENSE*
+  for (const dir of strip.allowedVendorDirs ?? []) {
+    const absDir = NodePath.join(REPO_ROOT, dir);
+    const entries = NodeFS.existsSync(absDir) ? NodeFS.readdirSync(absDir) : [];
+    const hasLicense = entries.some((name) => /^licen[cs]e(?:[._-].*)?$/i.test(name));
+    if (!hasLicense) {
+      findings.push({
+        rule: "legal-vendor-license",
+        file: dir,
+        detail: "Vendored directory is missing a LICENSE* file",
+      });
+    }
+  }
+
+  // 3b. Every checked-in font MUST be digest-pinned and ship an adjacent LICENSE* or *-OFL.txt
+  const pinnedDigests = strip.pinnedBinaryDigests ?? {};
+  for (const file of files) {
+    if (!/\.(?:woff2?|ttf|otf)$/i.test(file)) continue;
+    if (!Object.hasOwn(pinnedDigests, file)) {
+      findings.push({
+        rule: "legal-font-provenance",
+        file,
+        detail: "Checked-in font is not registered in strip-manifest.json pinnedBinaryDigests",
+      });
+    }
+    const dir = NodePath.dirname(file);
+    const entries = NodeFS.existsSync(NodePath.join(REPO_ROOT, dir))
+      ? NodeFS.readdirSync(NodePath.join(REPO_ROOT, dir))
+      : [];
+    const hasFontNotice = entries.some((name) =>
+      /^(?:licen[cs]e(?:[._-].*)?|.*-OFL\.txt)$/i.test(name),
+    );
+    if (!hasFontNotice) {
+      findings.push({
+        rule: "legal-font-license",
+        file,
+        detail: "Checked-in font directory is missing an adjacent LICENSE* or *-OFL.txt notice",
+      });
+    }
+  }
+
+  // 4. Zero inline base64 sourcemaps, leaked-source markers, or spoofed client headers in tracked sources
+  const LEAKED_OR_SPOOFED_RE =
+    /sourceMappingURL=data:|anthropic\.slack\.com|\.slack\.com\/archives\/|CLAUDE_CODE_DISABLE_MOUSE|CLAUDE_CODE_ACCESSIBILITY|GitHubCopilotChat\//;
+  for (const file of files) {
+    if (file === "scripts/audit-privacy.ts" || file === "scripts/sync-upstream.ts") continue;
+    if (!/\.(?:[cm]?[jt]sx?|css|html?|json|md|txt|sh|mjs|cjs|rs|zig)$/i.test(file)) continue;
+    const raw = textFile(file);
+    const match = LEAKED_OR_SPOOFED_RE.exec(raw);
+    if (match) {
+      findings.push({
+        rule: "legal-provenance",
+        file,
+        detail: `Disallowed provenance/spoofed marker found: ${match[0]}`,
+      });
+    }
+  }
+
+  // 5. Ensure zero GPL LiberationSans fonts or LICENSE_LIBERATION leaked into compiled dist assets
+  for (const distAssetDir of ["apps/web/dist/assets", "apps/server/dist/client/assets"]) {
+    const abs = NodePath.join(REPO_ROOT, distAssetDir);
+    if (!NodeFS.existsSync(abs)) continue;
+    for (const name of NodeFS.readdirSync(abs)) {
+      if (/LiberationSans.*\.ttf$|LICENSE_LIBERATION/i.test(name)) {
+        findings.push({
+          rule: "legal-gpl-asset",
+          file: `${distAssetDir}/${name}`,
+          detail: "GPL-2.0 LiberationSans asset must not be bundled into dist/",
+        });
+      }
+    }
+  }
+
+  // 6. On macOS, verify built .app bundles LGPL FFmpeg notices and non-pure-MIT license metadata
+  if (HostProcess.Platform.defaultValue() === "darwin") {
+    const arch = HostProcess.Architecture.defaultValue();
+    const mac = arch === "x64" ? "mac" : "mac-" + arch;
+    const appContents = NodePath.join(REPO_ROOT, "release", mac, "t8gnull.app", "Contents");
+    const appAsar = NodePath.join(appContents, "Resources", "app.asar");
+    if (NodeFS.existsSync(appAsar)) {
+      for (const reqFile of ["LICENSE-FFMPEG", "FFMPEG-SOURCE.md"]) {
+        const full = NodePath.join(appContents, "Resources", reqFile);
+        if (!NodeFS.statSync(full, { throwIfNoEntry: false })?.size) {
+          findings.push({
+            rule: "legal-lgpl-notice",
+            file: `release/${mac}/t8gnull.app/Contents/Resources/${reqFile}`,
+            detail: "macOS .app bundle is missing required LGPL-2.1 FFmpeg notice",
+          });
+        }
+      }
+      const asar = NodeModule.createRequire(NodePath.join(REPO_ROOT, "scripts/package.json"))(
+        "@electron/asar",
+      );
+      const pkg = JSON.parse(asar.extractFile(appAsar, "package.json").toString("utf8")) as {
+        license?: unknown;
+      };
+      if (typeof pkg.license !== "string" || !pkg.license.includes("LGPL-2.1-or-later")) {
+        findings.push({
+          rule: "legal-lgpl-metadata",
+          file: `release/${mac}/t8gnull.app/Contents/Resources/app.asar/package.json`,
+          detail: `Electron .app license metadata must disclose LGPL-2.1-or-later, got ${JSON.stringify(pkg.license)}`,
+        });
+      }
+    }
+  }
+}
+
 checkDependencies();
 auditSources();
 auditDefaultColors();
+auditLegalAndProvenanceGates();
 NodeChildProcess.execFileSync(process.execPath, [NodePath.join(REPO_ROOT, "scripts/check-icons.mjs")], { stdio: "inherit" });
 auditVendoredWasmIntegrity();
 for (const [relPath, expectedSha] of Object.entries(strip.pinnedBinaryDigests ?? {})) {

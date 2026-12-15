@@ -829,7 +829,10 @@ function main(): void {
         name: args.kind === "desktop" ? "t8gnull-desktop" : "t8gnull-server",
         version: args.tag,
         purl: rootBomRef,
-        licenses: [{ license: { id: "MIT" } }],
+        licenses:
+          args.kind === "desktop"
+            ? [{ expression: "MIT AND LGPL-2.1-or-later" }]
+            : [{ expression: "MIT AND OFL-1.1 AND CC-BY-4.0" }],
       },
     },
     components,

@@ -24,7 +24,13 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient, HttpRouter, HttpServer, type HttpServerRequest } from "effect/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpRouter,
+  HttpServer,
+  type HttpServerRequest,
+} from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -1039,7 +1045,11 @@ export const layerBackend = (ownership: ServerOwner, backend: Deferred.Deferred<
         Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
         Layer.provide(layerActivation),
         Layer.provide(layerApplicationObservability),
-        Layer.provideMerge(FetchHttpClient.layer),
+        Layer.provideMerge(
+          FetchHttpClient.layer.pipe(
+            Layer.provideMerge(Layer.succeed(HttpClient.TracerPropagationEnabled, false)),
+          ),
+        ),
         Layer.provide(VcsProcess.layer),
         Layer.provideMerge(AgentScopeLive.layer),
         Layer.provideMerge(layerPlatformServices),

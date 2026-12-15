@@ -51,7 +51,8 @@ export function isAllowedLoopbackOrAppOrigin(
   origin: string | undefined,
   policy?: LoopbackOriginPolicy,
 ): boolean {
-  if (origin === undefined || origin === "") return true;
+  if (origin === undefined) return true;
+  if (origin === "") return false;
   if ((DESKTOP_RENDERER_ORIGINS as readonly string[]).includes(origin)) return true;
   if (policy?.allowedOrigins?.includes(origin)) return true;
   try {

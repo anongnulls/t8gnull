@@ -56,7 +56,7 @@ function ProviderCustomColorPanel(props: {
   };
 
   return (
-    <div className="w-56 bg-popover">
+    <div className="w-56 bg-popover" data-provider-accent-picker>
       <div onPointerDownCapture={startDrag}>
         <ColorSaturationValuePlane
           label={gt`Accent color`}
@@ -127,6 +127,7 @@ function ProviderCustomColorPicker(props: {
             type="button"
             size="icon-sm"
             variant="ghost-muted"
+            data-provider-accent-swatch
             style={normalized ? { backgroundColor: normalized } : undefined}
             aria-label={
               normalized

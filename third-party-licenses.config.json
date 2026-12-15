@@ -229,6 +229,27 @@
           ]
         }
       ]
+    },
+    {
+      "bundles": [
+        "desktop"
+      ],
+      "license": "BSD-3-Clause",
+      "name": "Hyprland Wayland protocol specifications (hyprland-toplevel-export-v1, hyprland-toplevel-mapping-v1)",
+      "noticeFile": "native/hyprland-snap-shot/protocols/LICENSE",
+      "sourceUrl": "https://github.com/hyprwm/hyprland-protocols"
+    },
+    {
+      "bundles": [
+        "desktop"
+      ],
+      "license": "LGPL-2.1-or-later",
+      "name": "FFmpeg (Electron / Chromium dynamically linked libffmpeg)",
+      "noticeFiles": [
+        "scripts/licenses/FFMPEG-SOURCE.md",
+        "scripts/licenses/LICENSE-FFMPEG"
+      ],
+      "sourceUrl": "https://git.ffmpeg.org/ffmpeg.git"
     }
   ],
   "packageOverrides": [
@@ -307,7 +328,18 @@
       "name": "pdfjs-dist",
       "version": "6.4.299",
       "license": "Apache-2.0",
-      "sourceUrl": "https://github.com/mozilla/pdf.js"
+      "sourceUrl": "https://github.com/mozilla/pdf.js",
+      "excludeNoticeFiles": [
+        "standard_fonts/LICENSE_LIBERATION"
+      ],
+      "noticePreamble": "Note: t8gnull bundles only the BSD-3-Clause Foxit standard fonts (Foxit*.pfb and standard_fonts/LICENSE_FOXIT) from pdfjs-dist; GPL-2.0 LiberationSans-*.ttf fonts are excluded from bundled outputs."
+    },
+    {
+      "name": "@pierre/diffs",
+      "version": "1.7.0-beta.4",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://github.com/pierrecomputer/pierre",
+      "noticePreamble": "Apache-2.0 §4(b) Modification Notice: t8gnull applies patches/@pierre__diffs@1.7.0-beta.4.patch modifying dist/editor/editor.js, dist/editor/textMeasure.d.ts, dist/editor/textMeasure.js, dist/rows/RowSource.js, dist/utils/parsePatchFiles.js, and package.json (font re-measurement, mouse-drag selection, and patch parsing fixes). Modified JS/d.ts files carry prominent change notices."
     },
     {
       "name": "remark-math",

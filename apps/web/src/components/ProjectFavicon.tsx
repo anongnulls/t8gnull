@@ -68,7 +68,7 @@ export function ProjectFavicon(input: {
       input.className,
     );
     return (
-      <span aria-hidden="true" className={iconClassName}>
+      <span aria-hidden="true" data-project-icon className={iconClassName}>
         <Suspense fallback={<DynamicProjectIconFallback />}>
           <LucideProjectIcon
             name={project.projectIcon.name}
@@ -155,6 +155,7 @@ function ProjectFaviconFallback({
     return (
       <span
         aria-hidden="true"
+        data-project-emoji
         className={cn(
           "inline-flex size-3.5 shrink-0 items-center justify-center leading-none [container-type:size]",
           className,

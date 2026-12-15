@@ -123,6 +123,13 @@ function createWindow(
       sandbox: true,
     },
   });
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.on("will-navigate", (event) => {
+    event.preventDefault();
+  });
+  window.webContents.on("will-redirect", (event) => {
+    event.preventDefault();
+  });
   if (alwaysOnTopLevel) window.setAlwaysOnTop(true, alwaysOnTopLevel);
   window.setIgnoreMouseEvents(true);
   return window;

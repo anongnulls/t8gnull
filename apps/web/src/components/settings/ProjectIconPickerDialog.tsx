@@ -162,7 +162,10 @@ function ProjectIconPickerBody({
                   )}
                   onClick={() => setColor(option.value)}
                 >
-                  <span className={cn("size-4 rounded-full", option.swatchClassName)} />
+                  <span
+                    data-project-icon-swatch
+                    className={cn("size-4 rounded-full", option.swatchClassName)}
+                  />
                 </button>
               ))}
             </div>
@@ -254,6 +257,7 @@ function ProjectIconPickerBody({
                   <button
                     key={option.emoji}
                     type="button"
+                    data-project-emoji
                     aria-label={m(option.label)}
                     aria-pressed={emoji === option.emoji}
                     className={cn(

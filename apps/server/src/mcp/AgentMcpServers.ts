@@ -9,6 +9,11 @@ import {
   McpServerTransport,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  resolveForkBaseDir,
+  resolveIsolatedProviderPaths,
+} from "@t3tools/provider-core/server/instanceEnvironment";
+import * as ServerConfig from "../config.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -212,45 +217,51 @@ const configFiles = Effect.gen(function* () {
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
   const env = yield* HostProcess.Environment;
-  const dir = (variable: string, fallback: string) => {
-    const value = env[variable]?.trim();
-    return value === undefined || value.length === 0 ? path.join(home, fallback) : value;
-  };
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const baseDir = resolveForkBaseDir(
+    env,
+    home,
+    Option.isSome(serverConfig) ? serverConfig.value.baseDir : undefined,
+  );
+  // Read strictly inside `<T8GNULL_HOME>/providers/<driver>/` — never scan host dotdirs
+  // (~/.claude.json, ~/.codex, ~/.cursor, ~/.kiro, ~/.gemini, ~/.fx) or ambient env vars.
+  const providerRoot = (driver: string) =>
+    resolveIsolatedProviderPaths(baseDir, driver, undefined, true).rootDir;
   return [
     {
       agent: "Claude",
       driver: ProviderDriverKind.make("claudeAgent"),
-      path: path.join(dir("CLAUDE_CONFIG_DIR", ""), ".claude.json"),
+      path: path.join(providerRoot("claude"), ".claude.json"),
       parse: parseClaudeJson,
     },
     {
       agent: "Codex",
       driver: ProviderDriverKind.make("codex"),
-      path: path.join(dir("CODEX_HOME", ".codex"), "config.toml"),
+      path: path.join(providerRoot("codex"), "config.toml"),
       parse: parseCodexToml,
     },
     {
       agent: "Grok Build",
       driver: ProviderDriverKind.make("cursor"),
-      path: path.join(dir("CURSOR_CONFIG_DIR", ".cursor"), "mcp.json"),
+      path: path.join(providerRoot("cursor"), "mcp.json"),
       parse: parseMcpServersJson,
     },
     {
       agent: "Kiro",
       driver: ProviderDriverKind.make("kiro"),
-      path: path.join(home, ".kiro", "settings", "mcp.json"),
+      path: path.join(providerRoot("kiro"), "settings", "mcp.json"),
       parse: parseMcpServersJson,
     },
     {
       agent: "Antigravity",
       driver: ProviderDriverKind.make("antigravity"),
-      path: path.join(home, ".gemini", "antigravity", "mcp_config.json"),
+      path: path.join(providerRoot("antigravity"), "mcp_config.json"),
       parse: parseMcpServersJson,
     },
     {
       agent: "fx",
       driver: ProviderDriverKind.make("fx"),
-      path: path.join(dir("FX_HOME", ".fx"), "mcp.json"),
+      path: path.join(providerRoot("fx"), "mcp.json"),
       parse: parseMcpServersJson,
     },
   ] satisfies ReadonlyArray<ConfigFile>;

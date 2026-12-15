@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- constant-time digest comparison for seeded bootstrap credentials.
+import * as NodeCrypto from "node:crypto";
 import {
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
@@ -569,8 +571,17 @@ const make = Effect.gen(function* () {
       const seededResult: ConsumeResult = yield* Ref.modify(
         seededGrantsRef,
         (current): readonly [ConsumeResult, Map<string, StoredBootstrapGrant>] => {
-          const grant = current.get(credential);
-          if (!grant) {
+          const candidateDigest = NodeCrypto.createHash("sha256").update(credential).digest();
+          let matchedKey: string | undefined;
+          let grant: StoredBootstrapGrant | undefined;
+          for (const [key, entry] of current.entries()) {
+            const keyDigest = NodeCrypto.createHash("sha256").update(key).digest();
+            if (NodeCrypto.timingSafeEqual(keyDigest, candidateDigest)) {
+              matchedKey = key;
+              grant = entry;
+            }
+          }
+          if (!grant || matchedKey === undefined) {
             return [
               {
                 _tag: "error",
@@ -583,7 +594,7 @@ const make = Effect.gen(function* () {
 
           const next = new Map(current);
           if (DateTime.isGreaterThanOrEqualTo(now, grant.expiresAt)) {
-            next.delete(credential);
+            next.delete(matchedKey);
             return [
               {
                 _tag: "error",
@@ -624,9 +635,9 @@ const make = Effect.gen(function* () {
           const remainingUses = grant.remainingUses;
           if (typeof remainingUses === "number") {
             if (remainingUses <= 1) {
-              next.delete(credential);
+              next.delete(matchedKey);
             } else {
-              next.set(credential, {
+              next.set(matchedKey, {
                 ...grant,
                 remainingUses: remainingUses - 1,
               });

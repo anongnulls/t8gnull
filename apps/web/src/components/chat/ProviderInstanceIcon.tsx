@@ -17,6 +17,7 @@ import {
   OpenRouterIcon,
 } from "../Icons";
 
+import { isMonochromeTheme } from "../../lib/isMonochromeTheme";
 import { cn } from "~/lib/utils";
 import { providerClients } from "../settings/providerDriverMeta";
 import { ProviderPackageIcon } from "./ProviderPackageIcon";
@@ -47,22 +48,41 @@ const PROVIDER_TEXT_COLOR_BY_PROVIDER: Partial<Record<ProviderDriverKind, string
   [ProviderDriverKind.make("ollama")]: "text-black dark:text-white",
 };
 
-const BUNDLED_LOGO_COLOR_BY_PROVIDER: Partial<Record<ProviderDriverKind, string>> = {};
+const CHROMATIC_LOGO_COLOR_BY_PROVIDER: Partial<Record<ProviderDriverKind, string>> = {
+  [ProviderDriverKind.make("claudeAgent")]: "#D97757",
+};
 
 /** The logo's own color, or null for logos that swap between black and white per theme. */
-export function providerLogoColor(driverKind: ProviderDriverKind): string | null {
-  return BUNDLED_LOGO_COLOR_BY_PROVIDER[driverKind] ?? null;
+export function providerLogoColor(
+  driverKind: ProviderDriverKind,
+  monochrome: boolean = isMonochromeTheme(),
+): string | null {
+  if (monochrome) return null;
+  return CHROMATIC_LOGO_COLOR_BY_PROVIDER[driverKind] ?? null;
 }
 
-export function providerTextColor(driverKind: ProviderDriverKind): {
+export function providerTextColor(
+  driverKind: ProviderDriverKind,
+  monochrome: boolean = isMonochromeTheme(),
+): {
   readonly className?: string;
   readonly style?: CSSProperties;
 } {
   const icon = providerClients.get(driverKind)?.icon;
   if (icon) {
+    if (!monochrome && icon.fill) {
+      return {
+        className: "text-black dark:text-white",
+        style: { color: `light-dark(${icon.fill.light}, ${icon.fill.dark})` },
+      };
+    }
     return {
       className: "text-black dark:text-white",
     };
+  }
+  const brandColor = !monochrome ? CHROMATIC_LOGO_COLOR_BY_PROVIDER[driverKind] : undefined;
+  if (brandColor) {
+    return { style: { color: brandColor } };
   }
   const className = PROVIDER_TEXT_COLOR_BY_PROVIDER[driverKind];
   return className ? { className } : {};

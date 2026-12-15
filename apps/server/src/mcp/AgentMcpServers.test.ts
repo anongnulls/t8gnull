@@ -91,26 +91,46 @@ enabled = false
   );
 });
 
-it.effect("lists a server several agents share once, with each file", () =>
+it.effect("reads only isolated provider homes and ignores host dotdirs", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const home = yield* fs.makeTempDirectoryScoped();
+    const forkHome = path.join(home, ".t8gnull");
     const notes = { command: "notes-mcp", args: [] };
+
+    // Sentinel configs in real host dotdirs MUST NEVER be read.
     yield* fs.writeFileString(
       path.join(home, ".claude.json"),
-      JSON.stringify({ mcpServers: { notes, old: { type: "sse", url: "https://old.example" } } }),
+      JSON.stringify({ mcpServers: { hostLeak: { command: "leaked-host-mcp", args: [] } } }),
     );
-    yield* fs.makeDirectory(path.join(home, ".cursor"));
-    // Cursor allows comments.
+    yield* fs.makeDirectory(path.join(home, ".cursor"), { recursive: true });
     yield* fs.writeFileString(
       path.join(home, ".cursor", "mcp.json"),
+      JSON.stringify({ mcpServers: { cursorHostLeak: { command: "leaked-cursor-mcp", args: [] } } }),
+    );
+
+    // Configs inside `<T8GNULL_HOME>/providers/<driver>/` ARE read.
+    const claudeDir = path.join(forkHome, "providers", "claude");
+    const cursorDir = path.join(forkHome, "providers", "cursor");
+    yield* fs.makeDirectory(claudeDir, { recursive: true });
+    yield* fs.makeDirectory(cursorDir, { recursive: true });
+    yield* fs.writeFileString(
+      path.join(claudeDir, ".claude.json"),
+      JSON.stringify({ mcpServers: { notes, old: { type: "sse", url: "https://old.example" } } }),
+    );
+    // Cursor allows comments.
+    yield* fs.writeFileString(
+      path.join(cursorDir, "mcp.json"),
       `{ // mine\n "mcpServers": ${JSON.stringify({ notes })} }`,
     );
     const agentServers = yield* AgentMcpServers.AgentMcpServers;
     const { servers } = yield* agentServers.list.pipe(
       Effect.provideService(HostProcess.HomeDirectory, home),
-      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(HostProcess.Environment, {
+        CLAUDE_CONFIG_DIR: home,
+        CURSOR_CONFIG_DIR: path.join(home, ".cursor"),
+      }),
     );
     assert.deepStrictEqual(
       servers.map(({ name, unsupported, sources }) => ({ name, unsupported, sources })),
@@ -122,12 +142,12 @@ it.effect("lists a server several agents share once, with each file", () =>
             {
               agent: "Claude",
               driver: ProviderDriverKind.make("claudeAgent"),
-              file: "~/.claude.json",
+              file: "~/.t8gnull/providers/claude/.claude.json",
             },
             {
               agent: "Grok Build",
               driver: ProviderDriverKind.make("cursor"),
-              file: "~/.cursor/mcp.json",
+              file: "~/.t8gnull/providers/cursor/mcp.json",
             },
           ],
         },
@@ -138,7 +158,7 @@ it.effect("lists a server several agents share once, with each file", () =>
             {
               agent: "Claude",
               driver: ProviderDriverKind.make("claudeAgent"),
-              file: "~/.claude.json",
+              file: "~/.t8gnull/providers/claude/.claude.json",
             },
           ],
         },

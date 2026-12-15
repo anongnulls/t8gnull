@@ -4,6 +4,9 @@ import {
   AuthSessionId,
   AuthStandardClientScopes,
 } from "@t3tools/contracts";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Interactive CLI login spawns the local claude binary with inherited stdio.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeOS from "node:os";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -11,6 +14,14 @@ import * as Option from "effect/Option";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
+import {
+  ensureIsolatedMacOsKeychainSync,
+  ensureIsolatedProviderPathsSync,
+  resolveForkBaseDir,
+  resolveIsolatedProviderPaths,
+} from "@t3tools/provider-core/server/instanceEnvironment";
+import { buildBareChildEnv } from "@t3tools/shared/brand";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 
@@ -276,7 +287,90 @@ const sessionCommand = Command.make("session").pipe(
   Command.withSubcommands([sessionIssueCommand, sessionListCommand, sessionRevokeCommand]),
 );
 
+class ClaudeCliLoginError extends Schema.TaggedError<ClaudeCliLoginError>()(
+  "ClaudeCliLoginError",
+  {
+    message: Schema.String,
+    cause: Schema.optionalKey(Schema.Unknown),
+  },
+) {}
+
+const claudeLoginCommand = Command.make("claude-login", {
+  ...authLocationFlags,
+  instanceId: Flag.String("instance").pipe(
+    Flag.withDescription("Optional Claude provider instance ID (defaults to claudeAgent)."),
+    Flag.optional,
+  ),
+  binaryPath: Flag.String("binary").pipe(
+    Flag.withDescription("Path to the claude executable (defaults to `claude`)."),
+    Flag.withDefault("claude"),
+  ),
+}).pipe(
+  Command.withDescription(
+    "Sign in to Claude Code inside the isolated provider home and macOS keychain.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const hostEnvironment = yield* HostProcess.Environment;
+      const hostHome = yield* HostProcess.HomeDirectory;
+      const platform = yield* HostProcess.Platform;
+      const baseDir = resolveForkBaseDir(
+        hostEnvironment,
+        hostHome,
+        Option.getOrUndefined(flags.baseDir),
+      );
+      const instanceId = Option.getOrElse(flags.instanceId, () => "claudeAgent");
+      const isDefault = instanceId === "claudeAgent";
+      const isolatedPaths = resolveIsolatedProviderPaths(baseDir, "claude", instanceId, isDefault);
+      ensureIsolatedProviderPathsSync(isolatedPaths);
+      if (platform === "darwin") {
+        if (
+          !ensureIsolatedMacOsKeychainSync(isolatedPaths.homeDir, {
+            platform,
+            forceUnlock: true,
+            createHomeDir: true,
+          })
+        ) {
+          return yield* new ClaudeCliLoginError({
+            message:
+              "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+          });
+        }
+      }
+      const childEnv: NodeJS.ProcessEnv = {
+        ...buildBareChildEnv(hostEnvironment, { platform, preserveMacOsUser: true }),
+        HOME: isolatedPaths.homeDir,
+        USERPROFILE: isolatedPaths.homeDir,
+        XDG_CONFIG_HOME: isolatedPaths.xdgConfigHome,
+        XDG_DATA_HOME: isolatedPaths.xdgDataHome,
+        XDG_STATE_HOME: isolatedPaths.xdgStateHome,
+        XDG_CACHE_HOME: isolatedPaths.xdgCacheHome,
+        CLAUDE_CONFIG_DIR: isolatedPaths.rootDir,
+      };
+      if (platform === "darwin" && !childEnv.USER?.trim()) {
+        const fallbackUser = childEnv.LOGNAME?.trim() || NodeOS.userInfo().username.trim();
+        if (fallbackUser) childEnv.USER = fallbackUser;
+      }
+      const result = NodeChildProcess.spawnSync(flags.binaryPath, ["auth", "login"], {
+        env: childEnv,
+        stdio: "inherit",
+      });
+      if (result.error) {
+        return yield* new ClaudeCliLoginError({
+          message: `Failed to spawn ${flags.binaryPath}: ${result.error.message}`,
+          cause: result.error,
+        });
+      }
+      if ((result.status ?? 1) !== 0) {
+        return yield* new ClaudeCliLoginError({
+          message: `claude auth login exited with code ${String(result.status ?? 1)}.`,
+        });
+      }
+    }),
+  ),
+);
+
 export const authCommand = Command.make("auth").pipe(
   Command.withDescription("Manage the local auth control plane for headless deployments."),
-  Command.withSubcommands([pairingCommand, sessionCommand]),
+  Command.withSubcommands([pairingCommand, sessionCommand, claudeLoginCommand]),
 );

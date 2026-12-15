@@ -18,7 +18,7 @@ import {
   type ThemePreference,
 } from "../themePalette";
 import { useClientSettings } from "./useSettings";
-import { useTheme } from "./useTheme";
+import { useIsMonochromeTheme, useTheme } from "./useTheme";
 
 function resolveActiveThemeColors(
   theme: ThemePreference,
@@ -41,6 +41,7 @@ export function useHtmlRenderTheme() {
   );
   const sans = useClientSettings((settings) => settings.fontFamilySans);
   const mono = useClientSettings((settings) => settings.fontFamilyCode);
+  const monochrome = useIsMonochromeTheme();
   return htmlRenderTheme(
     Object.fromEntries(
       Object.entries(colors).map(([role, color]) => [role, themeColorToHex(color) ?? color]),
@@ -50,6 +51,7 @@ export function useHtmlRenderTheme() {
       sans: appearanceFontStack(sans, HTML_RENDER_DEFAULT_FONTS.sans),
       mono: appearanceFontStack(mono, HTML_RENDER_DEFAULT_FONTS.mono),
     },
+    { monochrome },
   );
 }
 

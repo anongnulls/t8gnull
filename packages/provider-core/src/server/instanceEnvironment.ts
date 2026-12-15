@@ -113,6 +113,60 @@ export function ensureIsolatedProviderPathsSync(paths: IsolatedProviderPaths): v
 export const ensureIsolatedProviderPaths = (paths: IsolatedProviderPaths): Effect.Effect<void> =>
   Effect.sync(() => ensureIsolatedProviderPathsSync(paths));
 
+/**
+ * Resolves the isolated directory tree for a fork-spawned stdio MCP server:
+ * `<baseDir>/mcp/<slug>-<sha256(serverId).slice(0,12)>/{home,xdg/{config,data,state,cache},tmp}`
+ */
+export function resolveIsolatedMcpPaths(baseDir: string, serverId: string): IsolatedProviderPaths {
+  const slug = sanitizeProviderSlug(serverId);
+  const suffix = NodeCrypto.createHash("sha256").update(serverId).digest("hex").slice(0, 12);
+  const resolvedBase = NodePath.resolve(baseDir);
+  const rootDir = NodePath.join(resolvedBase, "mcp", `${slug}-${suffix}`);
+  const xdgRoot = NodePath.join(rootDir, "xdg");
+  return {
+    rootDir,
+    homeDir: NodePath.join(rootDir, "home"),
+    xdgConfigHome: NodePath.join(xdgRoot, "config"),
+    xdgDataHome: NodePath.join(xdgRoot, "data"),
+    xdgStateHome: NodePath.join(xdgRoot, "state"),
+    xdgCacheHome: NodePath.join(xdgRoot, "cache"),
+    tmpDir: NodePath.join(rootDir, "tmp"),
+  };
+}
+
+/**
+ * Builds an isolated environment for a local stdio MCP server:
+ * strips ambient host secrets/dev-toolchain vars, confines HOME/XDG/TMPDIR under
+ * `<baseDir>/mcp/<server-id>/`, and overlays only the server's explicit config.env.
+ */
+export function buildIsolatedStdioMcpEnv(
+  baseDir: string,
+  serverId: string,
+  explicitEnv: Record<string, string>,
+  hostEnv: NodeJS.ProcessEnv = HostProcess.Environment.defaultValue(),
+  platform: NodeJS.Platform = HostProcess.Platform.defaultValue(),
+): Record<string, string> {
+  const paths = resolveIsolatedMcpPaths(baseDir, serverId);
+  ensureIsolatedProviderPathsSync(paths);
+  const bare = buildBareChildEnv(hostEnv, {
+    platform,
+    allowAmbientAuth: false,
+    injectTelemetryOptOut: true,
+    baseDir,
+  });
+  return {
+    ...bare,
+    HOME: paths.homeDir,
+    USERPROFILE: paths.homeDir,
+    XDG_CONFIG_HOME: paths.xdgConfigHome,
+    XDG_DATA_HOME: paths.xdgDataHome,
+    XDG_STATE_HOME: paths.xdgStateHome,
+    XDG_CACHE_HOME: paths.xdgCacheHome,
+    TMPDIR: paths.tmpDir,
+    ...explicitEnv,
+  };
+}
+
 export function resolveForkBaseDir(
   env: NodeJS.ProcessEnv,
   homeDir: string,

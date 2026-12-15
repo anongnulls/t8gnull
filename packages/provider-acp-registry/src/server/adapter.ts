@@ -465,7 +465,8 @@ export function acpRegistryIsolationOptions(
   return {
     preserveMacOsUser:
       slug.toLowerCase().includes("claude") ||
-      (settings.source === "local" && settings.commandPath.toLowerCase().includes("claude")),
+      settings.commandPath.toLowerCase().includes("claude") ||
+      settings.commandArgs.some((arg) => arg.toLowerCase().includes("claude")),
     isolation: {
       driver: `acp-${slug}`,
       instanceId,

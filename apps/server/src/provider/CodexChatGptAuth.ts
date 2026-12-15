@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - OAuth loopback listener uses Node APIs.
+import * as NodeCrypto from "node:crypto";
 import * as NodeHttp from "node:http";
 import {
   ProviderSetupError,
@@ -574,6 +575,14 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
               new Promise<NodeHttp.Server>((resolve, reject) => {
                 const callbackBase = "http://127.0.0.1/auth/callback";
                 const server = NodeHttp.createServer((request, response) => {
+                  const hostHeader = (request.headers.host ?? "").trim().toLowerCase();
+                  if (
+                    hostHeader.length > 0 &&
+                    !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(hostHeader)
+                  ) {
+                    response.writeHead(403).end("Forbidden host.");
+                    return;
+                  }
                   const url = URL.parse(request.url ?? "/", callbackBase);
                   if (request.method !== "GET" || url?.pathname !== "/auth/callback") {
                     response.writeHead(404).end();
@@ -674,7 +683,12 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
     });
     const returned = received.url;
     yield* Effect.gen(function* () {
-      if (returned.searchParams.get("state") !== state)
+      const returnedState = returned.searchParams.get("state") ?? "";
+      const stateMatches = NodeCrypto.timingSafeEqual(
+        NodeCrypto.createHash("sha256").update(returnedState).digest(),
+        NodeCrypto.createHash("sha256").update(state).digest(),
+      );
+      if (!stateMatches)
         return yield* failure("callback", "ChatGPT sign-in could not be verified. Start again.");
       if (returned.searchParams.has("error"))
         return yield* failure(

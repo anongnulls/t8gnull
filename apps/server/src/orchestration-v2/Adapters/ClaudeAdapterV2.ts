@@ -92,6 +92,11 @@ import * as LaunchedChild from "../../process/launchedChild.ts";
 import * as ProviderProcesses from "../../process/providerProcesses.ts";
 import * as SpawnWorker from "../../process/SpawnWorker.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  buildIsolatedStdioMcpEnv,
+  resolveForkBaseDir,
+  resolveIsolatedProviderPaths,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { compareSemverVersions } from "@t3tools/shared/semver";
@@ -1909,12 +1914,9 @@ export const layerQueryRunner: Layer.Layer<
         },
       };
       const queryHome = (sdkOptions.env ?? hostEnvironment).HOME?.trim();
-      if (
-        platform === "darwin" &&
-        queryHome &&
-        queryHome !== HostProcess.HomeDirectory.defaultValue()
-      ) {
+      if (platform === "darwin") {
         if (
+          !queryHome ||
           !ensureIsolatedMacOsKeychainSync(queryHome, {
             platform,
             forceUnlock: true,
@@ -3082,6 +3084,10 @@ export function claudeMcpQueryOverrides(input: {
 function claudeUserMcpServers(
   servers: ReadonlyArray<ResolvedMcpServer>,
 ): NonNullable<ClaudeQueryOptions["mcpServers"]> {
+  const hostEnv = HostProcess.Environment.defaultValue();
+  const hostHome = HostProcess.HomeDirectory.defaultValue();
+  const platform = HostProcess.Platform.defaultValue();
+  const baseDir = resolveForkBaseDir(hostEnv, hostHome);
   return Object.fromEntries(
     servers.map((server) => [
       server.name,
@@ -3090,7 +3096,13 @@ function claudeUserMcpServers(
             type: "stdio" as const,
             command: server.transport.command,
             args: [...server.transport.args],
-            env: mcpServerVariableRecord(server.transport.env),
+            env: buildIsolatedStdioMcpEnv(
+              baseDir,
+              server.name,
+              mcpServerVariableRecord(server.transport.env),
+              hostEnv,
+              platform,
+            ),
           }
         : claudeHttpMcpServer(server.transport),
     ]),
@@ -9156,11 +9168,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const cwd = context.input.runtimePolicy.cwd;
           if (cwd === null) return undefined;
           const configured = adapterOptions.environment.CLAUDE_CONFIG_DIR?.trim();
-          const configDir = configured ? path.resolve(cwd, configured) : undefined;
-          const projectsDir = path.join(
-            configDir ?? path.join(yield* HostProcess.HomeDirectory, ".claude"),
-            "projects",
-          );
+          const configDir = configured
+            ? path.resolve(cwd, configured)
+            : resolveIsolatedProviderPaths(
+                resolveForkBaseDir(
+                  yield* HostProcess.Environment,
+                  yield* HostProcess.HomeDirectory,
+                ),
+                "claude",
+                "claudeAgent",
+                true,
+              ).rootDir;
+          const projectsDir = path.join(configDir, "projects");
           // Claude names the project folder after the resolved, possibly hashed, cwd; find the session instead.
           let found: string | undefined;
           for (const project of yield* fileSystem
@@ -14650,12 +14669,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
         const claudeProjectsDir = Effect.gen(function* () {
           const configuredDir = adapterOptions.environment.CLAUDE_CONFIG_DIR?.trim() ?? "";
-          return path.join(
+          const baseClaudeDir =
             configuredDir.length > 0
               ? path.resolve(session.cwd, configuredDir)
-              : path.join(yield* HostProcess.HomeDirectory, ".claude"),
-            "projects",
-          );
+              : resolveIsolatedProviderPaths(
+                  resolveForkBaseDir(
+                    yield* HostProcess.Environment,
+                    yield* HostProcess.HomeDirectory,
+                  ),
+                  "claude",
+                  "claudeAgent",
+                  true,
+                ).rootDir;
+          return path.join(baseClaudeDir, "projects");
         });
 
         const locateClaudeTranscript = Effect.fnUntraced(function* (nativeThreadId: string) {

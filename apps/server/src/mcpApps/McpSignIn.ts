@@ -20,6 +20,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isAmbientAuthAllowed } from "@t3tools/shared/brand";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -120,6 +121,9 @@ const make = Effect.gen(function* () {
     const names = environmentReferenceNames(servers);
     if (names.length === 0) return servers;
     const environment = yield* HostProcess.Environment;
+    if (!isAmbientAuthAllowed(environment)) {
+      return servers;
+    }
     const unset = names.filter((name) => environment[name] === undefined);
     const shell: Partial<Record<string, string>> =
       unset.length === 0 || Option.isNone(spawner)
@@ -241,7 +245,7 @@ const make = Effect.gen(function* () {
         throughRunOrdinal: 0,
         keepIf: unfinished,
         reason: "manual_shutdown",
-        detail: `Signed in to ${input.server}; reopening through T3's MCP gateway.`,
+        detail: `Signed in to ${input.server}; reopening through the local MCP gateway.`,
       });
       if (!released) {
         yield* Effect.logInfo("mcp-sign-in.reopen-deferred", {
