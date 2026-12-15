@@ -1,4 +1,5 @@
 // The SDK leaves editor variables literal; agent-level stdio clients take precedence.
+import { resolveSkillPath, resolveSkillWorkspace } from "@t3tools/shared/symlink";
 import type { McpServerConfig } from "./cursorSdkTypes.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -153,10 +154,18 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
 
   const seen = new Set<string>();
   const servers: Record<string, McpServerConfig> = {};
+  // An unrestricted turn can load project config, but a checkout cannot designate
+  // a different project or a file outside it as the source of those settings.
+  const workspace = options.includeProject ? yield* resolveSkillWorkspace(projectRoot) : undefined;
+  const projectFile =
+    workspace && (yield* resolveSkillPath(workspace, cwd))
+      ? yield* resolveSkillPath(workspace, path.join(workspace, ".cursor", "mcp.json"))
+      : undefined;
   for (const file of [
-    ...(options.includeProject ? [path.join(projectRoot, ".cursor", "mcp.json")] : []),
+    ...(projectFile ? [projectFile] : []),
     ...(cursorDataDirectory ? [path.join(cursorDataDirectory, "mcp.json")] : []),
   ]) {
+    if (file === projectFile && (yield* fileSystem.stat(file)).type !== "File") continue;
     const contents = yield* readJsonc(file);
     // Like the SDK, expand before validating, so `"type": "${env:TYPE}"` is valid.
     const config = decodeCursorMcpFile(expand(contents, resolve));

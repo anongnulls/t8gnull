@@ -30,6 +30,12 @@ The [Node guard](packages/shared/src/security/egressFirewall.ts) restricts cover
 
 `ERR_T8GNULL_EGRESS_BLOCKED` indicates a rejected request. A rejection still means a request was attempted. Application checks cover selected APIs. Native code, subprocesses and services reached through a local proxy can make their own connections. A local model can also invoke a network tool. Use a separate OS account or virtual machine when a task needs stronger isolation.
 
+### Project skills and Cursor tools
+
+The server looks for project skills in the selected workspace. For fx, it skips parent directories. The fx, Claude and Cursor scanners resolve project links before reading skills and skip targets outside that workspace. Selecting your home folder or an alias of it does not turn your personal skill directories into project sources.
+
+When project tools are enabled, the server skips Cursor MCP settings that resolve outside the project. Provider profiles and explicitly configured search paths are separate sources. A native client you start can apply its own discovery rules. Review those settings before opening a project that contains links to other directories.
+
 ### Codex account selection
 
 The server rejects legacy managed Codex tasks because their account helper is unavailable. A saved profile can still appear in the account list. To use the native client, select **Use existing CLI** in the Codex provider settings if your policy allows it. Review the provider home and the signed-in account before sending a task. Switching profiles can change which conversations and local settings are available. Live task and resume checks remain open.

@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -7,18 +8,16 @@ import * as Path from "effect/Path";
 import { discoverFxSkills } from "./skills.ts";
 
 describe("discoverFxSkills", () => {
-  // fx 0.0.13 scans workspace roots from the workspace up to HOME, then
-  // ~/.fx/skills, then home compatibility roots (src/builtins/skills.zig), and
-  // lists ~/.fx/skills first, then workspace roots, then compatibility roots
-  // in scan order (skillGroupRank in src/core/skills/skill_runtime.zig).
-  it.effect("lists skills in fx's own order", () =>
+  it.effect("lists only the selected workspace and isolated FX_HOME in fx order", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      // The workspace sits under the fake HOME, so the upward walk stops there.
-      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-fx-skills-home-" });
-      const parent = path.join(home, "projects");
+      const host = yield* fileSystem.makeTempDirectoryScoped({ prefix: "fx-skills-host-" });
+      const parent = path.join(host, "projects");
       const workspace = path.join(parent, "app");
+      const home = path.join(host, "provider", "home");
+      const fxHome = path.join(host, "provider", "fx");
+      yield* fileSystem.makeDirectory(home, { recursive: true });
       const writeSkill = (root: string, name: string) =>
         fileSystem
           .makeDirectory(path.join(root, name), { recursive: true })
@@ -34,30 +33,63 @@ describe("discoverFxSkills", () => {
       yield* writeSkill(path.join(workspace, ".fx/skills"), "workspace-fx");
       yield* writeSkill(path.join(parent, ".agents/skills"), "parent-agents");
       yield* writeSkill(path.join(parent, "skills"), "parent-shared");
-      yield* writeSkill(path.join(home, ".claude/skills"), "home-claude");
-      yield* writeSkill(path.join(home, ".fx/skills"), "home-fx");
-      // HOME is not a workspace ancestor, and ~/skills is no fx root.
-      yield* writeSkill(path.join(home, "skills"), "home-shared");
+      yield* writeSkill(path.join(host, ".claude/skills"), "host-claude");
+      yield* writeSkill(path.join(host, ".fx/skills"), "host-fx");
+      yield* writeSkill(path.join(host, "skills"), "host-shared");
+      yield* writeSkill(path.join(fxHome, "skills"), "isolated-fx");
 
-      const skills = yield* discoverFxSkills({
-        cwd: workspace,
-        environment: { HOME: home, FX_HOME: path.join(home, ".fx") },
-      });
+      const names = (environment: NodeJS.ProcessEnv, cwd = workspace) =>
+        discoverFxSkills({ cwd, environment }).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, host),
+          Effect.map((skills) => skills.map((skill) => skill.name)),
+        );
+      assert.deepEqual(yield* names({ HOME: home, FX_HOME: fxHome }), [
+        "isolated-fx",
+        "workspace-fx",
+        "workspace-claude",
+      ]);
+      const alias = path.join(parent, "home-link");
+      yield* fileSystem.symlink(host, alias);
+      for (const cwd of [host, alias]) {
+        assert.deepEqual(yield* names({ HOME: home, FX_HOME: fxHome }, cwd), ["isolated-fx"]);
+      }
+      assert.deepEqual(yield* names({ HOME: home }), ["workspace-fx", "workspace-claude"]);
+      assert.deepEqual(yield* names({ FX_HOME: fxHome }), [
+        "isolated-fx",
+        "workspace-fx",
+        "workspace-claude",
+      ]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 
-      // Only FX_HOME/skills and workspace roots are scanned; host ~/.claude/skills is ignored.
-      assert.deepEqual(
-        skills.map((skill) => skill.name),
-        ["home-fx", "workspace-fx", "parent-shared", "workspace-claude", "parent-agents"],
+  it.effect("keeps local aliases and excludes links that leave the workspace", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "fx-skills-links-" });
+      const cwd = path.join(root, "app");
+      const outside = path.join(root, "app-other");
+      const skills = path.join(cwd, "skills");
+      const document = (name: string) => `---\nname: ${name}\n---\n`;
+      yield* fs.makeDirectory(path.join(skills, "linked-file"), { recursive: true });
+      yield* fs.makeDirectory(path.join(cwd, "shared"), { recursive: true });
+      yield* fs.writeFileString(path.join(cwd, "shared", "SKILL.md"), document("inside"));
+      yield* fs.symlink(path.join(cwd, "shared"), path.join(skills, "linked-local"));
+      const external = path.join(outside, "skills", "hidden");
+      yield* fs.makeDirectory(external, { recursive: true });
+      yield* fs.writeFileString(path.join(external, "SKILL.md"), document("outside"));
+      yield* fs.symlink(outside, path.join(cwd, ".agents"));
+      yield* fs.symlink(external, path.join(skills, "linked-folder"));
+      yield* fs.symlink(
+        path.join(external, "SKILL.md"),
+        path.join(skills, "linked-file", "SKILL.md"),
       );
-
-      // Without FX_HOME, even host ~/.fx/skills is ignored.
-      const workspaceOnlySkills = yield* discoverFxSkills({
-        cwd: workspace,
-        environment: { HOME: home },
-      });
+      const fxHome = path.join(root, "managed");
+      yield* fs.symlink(outside, fxHome);
+      const found = yield* discoverFxSkills({ cwd, environment: { HOME: root, FX_HOME: fxHome } });
       assert.deepEqual(
-        workspaceOnlySkills.map((skill) => skill.name),
-        ["workspace-fx", "parent-shared", "workspace-claude", "parent-agents"],
+        found.map((skill) => skill.name),
+        ["inside"],
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
