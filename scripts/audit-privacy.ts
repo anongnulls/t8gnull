@@ -12,8 +12,6 @@ import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import { isBrowserImportDisabledByBuildEnv } from "./lib/desktop-external-packages.ts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-
 const REPO_ROOT = NodePath.resolve(import.meta.dirname, "..");
 const ALLOW_MISSING_DIST = process.argv.includes("--allow-missing-dist");
 
@@ -150,6 +148,27 @@ const { strip, files, stubs } = inspectRepository() as {
   files: string[];
   stubs: { themeOverrides: { path: string }[] };
 };
+
+// A fresh source checkout cannot import the workspace or inspect compiled assets.
+// Reject incomplete installations and partial builds, including dangling links.
+const present = (path: string) =>
+  NodeFS.lstatSync(NodePath.join(REPO_ROOT, path), { throwIfNoEntry: false }) !== undefined;
+const sourceOnly = !present("node_modules");
+if (sourceOnly && !ALLOW_MISSING_DIST) {
+  throw new Error("Missing installation. Build first or request a source-only audit.");
+}
+if (sourceOnly) {
+  const outputs = [
+    "apps/server/dist", "apps/web/dist", "apps/desktop/dist", "apps/desktop/dist-electron",
+    "release", "apps/web/deps/words/dist", "apps/web/src/terminal/ghostty/generated",
+  ];
+  const modules = files.filter((file) => NodePath.basename(file) === "package.json")
+    .map((file) => NodePath.join(NodePath.dirname(file), "node_modules"));
+  const partial = [...outputs, ...modules].find(present);
+  if (partial) throw new Error("Partial installation or build at " + partial);
+}
+const HostProcess = sourceOnly ? undefined : await import("@t3tools/shared/HostProcess");
+
 const banned = new Set(strip.bannedDependencies.js);
 const development = new Set(strip.devOnlyLockfileAllowlist);
 const actions = strip.explicitNetworkActions;
@@ -185,6 +204,21 @@ function checkDependencies(): void {
   for (const dir of projects) {
     const file = NodePath.posix.join(dir, "package.json");
     if (!manifests.includes(file)) throw new Error("Missing package manifest " + file);
+  }
+  // Before installation require the same dependency inputs checked by the full audit.
+  const inputs = [...manifests, "pnpm-lock.yaml", "pnpm-workspace.yaml", "strip-manifest.json"].sort();
+  const hash = NodeCrypto.createHash("sha256");
+  for (const file of inputs) {
+    const bytes = NodeFS.readFileSync(NodePath.join(REPO_ROOT, file));
+    hash.update(file + "\0" + NodeCrypto.createHash("sha256").update(bytes).digest("hex") + "\n");
+  }
+  const digest = hash.digest("hex");
+  if (digest !== "5a5f6dc4fce51c83b8c5d88d2873c40de49e3be7f97aefb18fd922342e80b9ee") {
+    throw new Error("Dependency inputs changed. Review lockfile and manifests before updating the pin. SHA-256 " + digest);
+  }
+  if (sourceOnly) {
+    console.log("Verified pinned dependency inputs. Installed packages and generated assets require a build.");
+    return;
   }
   const yaml = NodeModule.createRequire(NodePath.join(REPO_ROOT, "apps/server/package.json"))("yaml");
   const docs = yaml.parseAllDocuments(textFile("pnpm-lock.yaml"));
@@ -310,6 +344,7 @@ function checkDistText(file: string, text: string, server: boolean): void {
 }
 
 function auditCompiledDist(): void {
+  if (!HostProcess) return;
   const notices = textFile("THIRD_PARTY_LICENSES.txt");
   const checkPackage = checkPackageNotices(notices);
   const nodeLicense = textFile("scripts/licenses/NODE_LICENSE.txt");
@@ -684,7 +719,7 @@ function auditLegalAndProvenanceGates(): void {
   }
 
   // 6. On macOS, verify built .app bundles LGPL FFmpeg notices and non-pure-MIT license metadata
-  if (HostProcess.Platform.defaultValue() === "darwin") {
+  if (HostProcess?.Platform.defaultValue() === "darwin") {
     const arch = HostProcess.Architecture.defaultValue();
     const mac = arch === "x64" ? "mac" : "mac-" + arch;
     const appContents = NodePath.join(REPO_ROOT, "release", mac, "t8gnull.app", "Contents");
@@ -721,8 +756,11 @@ checkDependencies();
 auditSources();
 auditDefaultColors();
 auditLegalAndProvenanceGates();
-NodeChildProcess.execFileSync(process.execPath, [NodePath.join(REPO_ROOT, "scripts/check-icons.mjs")], { stdio: "inherit" });
-auditVendoredWasmIntegrity();
+if (!sourceOnly) {
+  NodeChildProcess.execFileSync(process.execPath, [NodePath.join(REPO_ROOT, "scripts/check-icons.mjs")], { stdio: "inherit" });
+  auditVendoredWasmIntegrity();
+  auditPierreWordsIntegrity();
+}
 for (const [relPath, expectedSha] of Object.entries(strip.pinnedBinaryDigests ?? {})) {
   const full = NodePath.join(REPO_ROOT, relPath);
   if (!NodeFS.existsSync(full)) {
@@ -734,7 +772,6 @@ for (const [relPath, expectedSha] of Object.entries(strip.pinnedBinaryDigests ??
     findings.push({ rule: "binary-digest", file: relPath, detail: `SHA-256 mismatch: expected ${expectedSha.slice(0, 12)}, got ${actual.slice(0, 12)}` });
   }
 }
-auditPierreWordsIntegrity();
 auditCompiledDist();
 
 if (findings.length > 0) {

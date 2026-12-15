@@ -78,3 +78,8 @@ When auditing a real Electron or browser workflow manually:
 - Observe the Electron desktop app and standalone browser UI independently across fresh start, returning profile, idle wait, and active provider turns.
 - Compare external CLI providers directly against running them through `t8gnull` under the same account and settings so provider-native traffic is separated from server traffic.
 - Report unexpected outbound requests privately following [SECURITY.md](SECURITY.md) with a minimal synthetic reproduction.
+
+## Checking a clean checkout
+
+Before installing dependencies, run `node scripts/audit-privacy.ts --allow-missing-dist`.
+This mode checks the source, pinned binary hashes and a combined SHA-256 digest of the package manifests, workspace configuration, lockfile and stripping policy. It rejects partial installations and build directories. Review any changes to those inputs before updating the digest in the audit script. Run `just check` after installation to validate the dependency graph, installed licenses, rendered icons, generated assets, compiled outputs and runtime controls.
