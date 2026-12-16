@@ -125,6 +125,9 @@ interface TaskFolderCheckout {
   readonly repositoryPath: string;
 }
 
+/** A bound standalone thread already knows its project. Task members use their own repositories. */
+export type SubmoduleSettingsSource = string | { readonly projectId: ProjectId };
+
 export class TaskFolders extends Context.Service<
   TaskFolders,
   {
@@ -201,7 +204,7 @@ export class TaskFolders extends Context.Service<
     /** Checks an existing checkout without initializing or updating any submodule. */
     readonly checkSubmodules: (
       worktreePath: string,
-      repositoryPath?: string,
+      source?: SubmoduleSettingsSource,
     ) => Effect.Effect<boolean>;
     /** The task folder that is, or contains, `target`. */
     readonly find: (target: string) => Effect.Effect<TaskFolder | null, TaskFolderError>;
@@ -1253,7 +1256,7 @@ const make = Effect.gen(function* () {
   const checkSubmodules: TaskFolders["Service"]["checkSubmodules"] = Effect.fn(
     "TaskFolders.checkSubmodules",
   )(
-    function* (worktreePath, repositoryPath = worktreePath) {
+    function* (worktreePath, source = worktreePath) {
       const root = yield* fileSystem.realPath(worktreePath);
       const pending = [root];
       let recursive = true;
@@ -1283,13 +1286,13 @@ const make = Effect.gen(function* () {
         if (!recursive) continue;
         if (cwd === root) {
           const current = yield* settings.getSettings;
-          const project = hasProjectSettingsOverrides(current)
-            ? yield* projects.findActiveByWorkspaceRoot(repositoryPath)
-            : Option.none();
-          const setting = resolveProjectSettings(
-            current,
-            Option.getOrNull(project)?.projectId ?? null,
-          ).settings.worktreeSubmodules;
+          let projectId: ProjectId | null = null;
+          if (typeof source !== "string") projectId = source.projectId;
+          else if (hasProjectSettingsOverrides(current)) {
+            const project = yield* projects.findActiveByWorkspaceRoot(source);
+            projectId = Option.getOrNull(project)?.projectId ?? null;
+          }
+          const setting = resolveProjectSettings(current, projectId).settings.worktreeSubmodules;
           const config =
             setting === null && files.includes(T3_PROJECT_FILE_NAME)
               ? yield* read("show", `HEAD:${T3_PROJECT_FILE_NAME}`)

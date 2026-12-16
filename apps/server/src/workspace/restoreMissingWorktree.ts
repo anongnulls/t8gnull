@@ -35,32 +35,26 @@ import { TerminalCwdRecovery } from "../terminal/Manager.ts";
 export const SUBMODULE_SETUP_REQUIRED =
   "Review and initialize the required submodules in the worktree and its task repositories, then retry workspace preparation.";
 
-// Retries and recovery reuse a bound checkout instead of receiving the driver's
-// progress callbacks. Inspect the current task membership before running setup.
+// Later messages and retries reuse a bound checkout without receiving the
+// driver's progress callbacks. Check the current dependencies before starting.
 export const requireWorktreeSubmodules = Effect.fn("requireWorktreeSubmodules")(function* (
   folders: TaskFolders.TaskFolders["Service"],
   worktreePath: string,
-  projectRoot?: string,
+  source: TaskFolders.SubmoduleSettingsSource,
 ) {
   const task = yield* folders.find(worktreePath);
-  // A normal provider turn only checks managed task membership. Existing
-  // standalone checkouts require this check only on preparation or restoration.
-  if (!task && projectRoot === undefined) return;
-  const checkouts = [
-    ...(!task || task.projectIsWorktree
-      ? [
-          {
-            worktreePath: task?.projectPath ?? worktreePath,
-            repositoryPath: task?.projectRoot ?? projectRoot,
-          },
-        ]
-      : []),
-    ...(task?.repositories ?? []),
-  ];
-  for (const checkout of checkouts) {
-    if (!(yield* folders.checkSubmodules(checkout.worktreePath, checkout.repositoryPath)))
-      return yield* new TaskFolderError({ operation: "read", detail: SUBMODULE_SETUP_REQUIRED });
-  }
+  const check = (checkout: string, settings: TaskFolders.SubmoduleSettingsSource) =>
+    folders.checkSubmodules(checkout, settings).pipe(
+      Effect.filterOrFail(
+        (ready) => ready,
+        () => new TaskFolderError({ operation: "read", detail: SUBMODULE_SETUP_REQUIRED }),
+      ),
+      Effect.asVoid,
+    );
+  if (!task) return yield* check(worktreePath, source);
+  if (task.projectIsWorktree) yield* check(task.projectPath, task.projectRoot);
+  for (const repository of task.repositories)
+    yield* check(repository.worktreePath, repository.repositoryPath);
 });
 
 export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateError>()(

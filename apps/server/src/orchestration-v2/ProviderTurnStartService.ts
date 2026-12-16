@@ -1162,19 +1162,34 @@ export const layer: Layer.Layer<
           }),
         };
       }
-      // Restoring a task member alone never authorizes project setup. The restore
-      // may have happened in a terminal or a previous turn, so recheck current
-      // members even when there is no pending setup record.
-      if (projection.thread.worktreePath !== null && projection.thread.branch !== null) {
+      // A handoff can leave a complete Git index but defer submodules without
+      // leaving a setup marker. Recheck on every turn, including detached Git
+      // checkouts. Branchless scratch folders have no Git dependencies.
+      const { worktreePath, branch, projectId } = projection.thread;
+      if (
+        worktreePath !== null &&
+        (branch !== null ||
+          (yield* fileSystem
+            .exists(path.join(worktreePath, ".git"))
+            .pipe(Effect.orElseSucceed(() => true))))
+      ) {
         const ready = yield* Effect.result(
-          requireWorktreeSubmodules(taskFolders, projection.thread.worktreePath),
+          requireWorktreeSubmodules(taskFolders, worktreePath, { projectId }),
         );
         if (ready._tag === "Failure") {
+          const missing = !(yield* fileSystem
+            .exists(worktreePath)
+            .pipe(Effect.orElseSucceed(() => true)));
           yield* settleStartFailure({
             signal: "worktree-setup-failure",
-            title: "Task workspace is not ready",
+            title: "Workspace is not ready",
             error: ready.failure,
-            message: ready.failure.message,
+            ...(missing
+              ? {
+                  code: WORKSPACE_MISSING_ERROR_CODE,
+                  message: missingWorkspaceMessage(worktreePath),
+                }
+              : { message: ready.failure.message }),
           });
           return;
         }

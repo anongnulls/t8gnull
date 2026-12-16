@@ -37,6 +37,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
+import {
+  layerTaskFoldersWithGit,
+  taskFoldersTestProjectId,
+} from "../workspace/TaskFolders.testkit.ts";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -2875,6 +2879,117 @@ effectIt.effect.each(["project", "member"] as const)(
           ]);
       }
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+effectIt.live(
+  "rechecks a bound standalone checkout on later messages without repeating handoff setup",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "handoff-submodules-" });
+      const workspaceRoot = path.join(root, "project");
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const git = (cwd: string, ...args: string[]) =>
+        driver
+          .execute({ operation: "test.handoffReadiness", cwd, args })
+          .pipe(Effect.map((result) => result.stdout.trim()));
+      yield* fileSystem.makeDirectory(workspaceRoot);
+      yield* git(workspaceRoot, "init", "-b", "main");
+      yield* git(workspaceRoot, "config", "user.name", "Test");
+      yield* git(workspaceRoot, "config", "user.email", "test@example.com");
+      yield* git(workspaceRoot, "commit", "--allow-empty", "-m", "base");
+      const tip = yield* git(workspaceRoot, "rev-parse", "HEAD");
+      yield* fileSystem.writeFileString(
+        path.join(workspaceRoot, ".gitmodules"),
+        '[submodule "lib"]\n  path = lib\n  url = ../lib\n',
+      );
+      yield* git(workspaceRoot, "add", ".gitmodules");
+      yield* git(workspaceRoot, "update-index", "--add", "--cacheinfo", "160000", tip, "lib");
+      yield* git(workspaceRoot, "commit", "-m", "add dependency");
+      yield* git(workspaceRoot, "worktree", "add", "-b", "feature/restore", worktreePath);
+      const child = path.join(worktreePath, "lib");
+      for (const phase of ["later message", "retry", "detached", "opt out", "ready"] as const) {
+        if (phase === "detached") yield* git(worktreePath, "checkout", "--detach");
+        if (phase === "opt out") yield* git(worktreePath, "checkout", "feature/restore");
+        if (phase === "ready") {
+          yield* git(child, "init", "-b", "main");
+          yield* git(child, "fetch", workspaceRoot, tip);
+          yield* git(child, "checkout", "--detach", tip);
+        }
+        const folders = yield* Layer.build(
+          layerTaskFoldersWithGit({
+            workspaceRoot,
+            trackedFolders: [],
+            thread: null,
+            settings:
+              phase === "opt out"
+                ? {
+                    projectSettingsOverrides: {
+                      [taskFoldersTestProjectId]: { worktreeSubmodules: "none" },
+                    },
+                  }
+                : {},
+          }),
+        );
+        const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+        const harness = makeLocalCommandHarness({
+          text: "New message",
+          worktreesDir,
+          workspaceRoot,
+          worktreePath,
+          fileSystem,
+          runSetup,
+          failReadsAfterRunning: true,
+          taskFolders: Layer.succeed(
+            TaskFolders.TaskFolders,
+            yield* TaskFolders.TaskFolders.pipe(Effect.provide(folders)),
+          ),
+        });
+        const projection = harness.projection();
+        harness.setProjection({
+          ...projection,
+          thread: {
+            ...projection.thread,
+            projectId: taskFoldersTestProjectId,
+            branch: phase === "detached" ? null : projection.thread.branch,
+          },
+        });
+        yield* harness.start;
+        const ready = phase === "opt out" || phase === "ready";
+        expect(harness.open).toHaveBeenCalledTimes(ready ? 1 : 0);
+        expect(harness.startRootRun).toHaveBeenCalledTimes(ready ? 1 : 0);
+        expect(runSetup).not.toHaveBeenCalled();
+        expect(harness.createWorktree).not.toHaveBeenCalled();
+        expect(harness.markSetupPending).not.toHaveBeenCalled();
+        expect(harness.setupDone).not.toHaveBeenCalled();
+        expect(yield* fileSystem.exists(path.join(child, ".git"))).toBe(phase === "ready");
+        if (!ready)
+          expect(harness.projection().turnItems).toMatchObject([
+            { type: "error", failure: { message: expect.stringContaining("submodules") } },
+          ]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
+effectIt.effect("does not require Git in a branchless scratch folder", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const worktreePath = yield* fileSystem.makeTempDirectoryScoped({ prefix: "scratch-turn-" });
+    const harness = makeLocalCommandHarness({
+      text: "New message",
+      worktreePath,
+      fileSystem,
+      failReadsAfterRunning: true,
+      submodulesDeferred: true,
+    });
+    const projection = harness.projection();
+    harness.setProjection({ ...projection, thread: { ...projection.thread, branch: null } });
+    yield* harness.start;
+    expect(harness.open).toHaveBeenCalledOnce();
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 const restoredHandoffCases = [
