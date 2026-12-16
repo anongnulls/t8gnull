@@ -19,6 +19,7 @@ import {
   AuthSessionId,
   AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
+  TerminalCwdStatError,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -204,7 +205,15 @@ import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
 import * as LayoutCommandApprovalWrites from "./workspace/LayoutCommandApprovalWrites.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
-import { ThreadWorktreeRestore } from "./workspace/restoreMissingWorktree.ts";
+import {
+  TERMINAL_FRAME_TYPE,
+  decodeTerminalBinaryFrame,
+} from "@t3tools/shared/terminalBinaryFrame";
+import {
+  ThreadWorktreeRestore,
+  WorktreeRecreateError,
+  WorktreeSetupHandoffError,
+} from "./workspace/restoreMissingWorktree.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
@@ -1722,6 +1731,144 @@ const layerConfigSources = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+const decodeControlJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
+const websocketFixture = Effect.fnUntraced(function* (
+  subject: string,
+  attachOutputStream?: TerminalManager.TerminalManager["Service"]["attachOutputStream"],
+) {
+  const services = Layer.mergeAll(
+    layerUnusedConfigRpcServices,
+    Layer.mock(TerminalManager.TerminalManager)(attachOutputStream ? { attachOutputStream } : {}),
+    Layer.mock(ServerBrowser.ServerBrowser)({
+      profileReporter: Effect.succeed(() => Effect.void),
+    }),
+    Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+      authenticateWebSocketUpgrade: () =>
+        Effect.succeed({
+          sessionId: AuthSessionId.make("compression-test"),
+          subject,
+          method: "bearer-access-token",
+          scopes: attachOutputStream ? [AuthTerminalOperateScope] : [],
+        }),
+    }),
+    Layer.mock(SessionStore.SessionStore)({
+      cookieName: "compression-test",
+      legacyCookieName: undefined,
+      markConnected: () => Effect.void,
+      markDisconnected: () => Effect.void,
+      awaitInvalidation: () => Effect.never,
+    }),
+    Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
+    Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+      namedProjectsRoot: process.cwd(),
+    }),
+    Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+    Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+    Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+    Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+    Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+    Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+    Layer.mock(VcsProcess.VcsProcess)({
+      run: (input) =>
+        Effect.fail(
+          new VcsProcessSpawnError({
+            operation: input.operation,
+            command: input.command,
+            cwd: input.cwd,
+            cause: "No VCS commands in the compression fixture",
+          }),
+        ),
+    }),
+    ProviderInstallationGate.layer,
+    FetchHttpClient.layer,
+  );
+  const context = yield* Layer.build(
+    HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+      Layer.provideMerge(
+        NodeHttpServer.layer(NodeHttp.createServer, {
+          host: "127.0.0.1",
+          port: 0,
+          websocket: { perMessageDeflate: true },
+        }),
+      ),
+      Layer.provide(services),
+      Layer.provide(layerConfigSources),
+    ),
+  );
+  const server = Context.get(context, HttpServer.HttpServer);
+  const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+  return origin;
+});
+
+const binaryTerminalLaunchFailures = [
+  {
+    reason: "incomplete-checkout",
+    message:
+      "Checkout incomplete. Preserve partial files and verify the branch before finishing checkout.",
+  },
+  {
+    reason: "setup-unverified",
+    message: "Verify the worktree setup manually. Review the server setup error before retrying.",
+  },
+  {
+    reason: "setup-unavailable",
+    message: "Setup unavailable. Check access to the project and server state, then retry.",
+  },
+] as const;
+
+it.live.each(binaryTerminalLaunchFailures)(
+  "reports $reason on a binary terminal before any snapshot",
+  ({ reason, message }) =>
+    Effect.gen(function* () {
+      const cwd = "/fixture/partial";
+      const cause =
+        reason === "incomplete-checkout"
+          ? new WorktreeRecreateError({
+              worktreePath: cwd,
+              branch: "feature",
+              cause: new Error("internal details"),
+              incomplete: true,
+            })
+          : new WorktreeSetupHandoffError({
+              worktreePath: cwd,
+              cause: new Error("internal setup details"),
+              ...(reason === "setup-unverified" ? { marker: "/fixture/private-setup-record" } : {}),
+            });
+      const origin = yield* websocketFixture("desktop-bootstrap", () =>
+        Stream.fail(new TerminalCwdStatError({ cwd, cause })),
+      );
+      const socket = yield* Effect.acquireRelease(
+        Effect.sync(
+          () =>
+            new WebSocket(
+              `${origin}/ws/terminal?threadId=test&terminalId=first&cwd=${encodeURIComponent(cwd)}`,
+              { origin: "t8gnull://app" },
+            ),
+        ),
+        (socket) => Effect.sync(() => socket.terminate()),
+      );
+      const bytes = yield* Effect.promise(
+        () =>
+          new Promise<Uint8Array>((resolve, reject) => {
+            socket.binaryType = "arraybuffer";
+            socket.once("message", (payload) => resolve(new Uint8Array(payload as ArrayBuffer)));
+            socket.once("error", reject);
+            socket.once("close", () => reject(new Error("Closed before the error frame")));
+          }),
+      ).pipe(Effect.timeout("3 seconds"));
+      const frame = decodeTerminalBinaryFrame(bytes);
+      assert.equal(frame?.type, TERMINAL_FRAME_TYPE.control);
+      const control = yield* decodeControlJson(new TextDecoder().decode(frame?.payload));
+      assert.deepEqual(control, {
+        type: "error",
+        phase: "launch",
+        reason,
+        message,
+      });
+    }).pipe(Effect.scoped),
+);
+
 it.live.each([
   { subject: "desktop-bootstrap", extensions: "", framed: false },
   { subject: "one-time-token", extensions: "permessage-deflate", framed: false },
@@ -1729,74 +1876,14 @@ it.live.each([
   "negotiates compression for $subject sessions (framed=$framed)",
   ({ subject, extensions, framed }) =>
     Effect.gen(function* () {
-      const services = Layer.mergeAll(
-        layerUnusedConfigRpcServices,
-        Layer.mock(ServerBrowser.ServerBrowser)({
-          profileReporter: Effect.succeed(() => Effect.void),
-        }),
-        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-          authenticateWebSocketUpgrade: () =>
-            Effect.succeed({
-              sessionId: AuthSessionId.make("compression-test"),
-              subject,
-              method: "bearer-access-token",
-              scopes: [],
-            }),
-        }),
-        Layer.mock(SessionStore.SessionStore)({
-          cookieName: "compression-test",
-          legacyCookieName: undefined,
-          markConnected: () => Effect.void,
-          markDisconnected: () => Effect.void,
-          awaitInvalidation: () => Effect.never,
-        }),
-        Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
-        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-          namedProjectsRoot: process.cwd(),
-        }),
-        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
-        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
-        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
-        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
-        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
-        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
-        Layer.mock(VcsProcess.VcsProcess)({
-          run: (input) =>
-            Effect.fail(
-              new VcsProcessSpawnError({
-                operation: input.operation,
-                command: input.command,
-                cwd: input.cwd,
-                cause: "No VCS commands in the compression fixture",
-              }),
-            ),
-        }),
-        ProviderInstallationGate.layer,
-        FetchHttpClient.layer,
-      );
-      const context = yield* Layer.build(
-        HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
-          Layer.provideMerge(
-            NodeHttpServer.layer(NodeHttp.createServer, {
-              host: "127.0.0.1",
-              port: 0,
-              websocket: { perMessageDeflate: true },
-            }),
-          ),
-          Layer.provide(services),
-          Layer.provide(layerConfigSources),
-        ),
-      );
-      const server = Context.get(context, HttpServer.HttpServer);
-      const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+      const origin = yield* websocketFixture(subject);
       const socket = yield* Effect.acquireRelease(
         Effect.sync(
           () =>
             new WebSocket(
               `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}${framed ? `&${SOCKET_FRAME_PARTS_QUERY_PARAM}=1` : ""}`,
               {
-                origin: "t3code://app",
+                origin: "t8gnull://app",
               },
             ),
         ),
@@ -3289,6 +3376,27 @@ it.effect(
         const exits = yield* Queue.unbounded<string>();
         const services = Layer.mergeAll(
           layerUnusedConfigRpcServices,
+          Layer.mock(ProjectStore.ProjectStoreV2)({
+            get: (id) =>
+              Effect.succeedSome({
+                projectId: id,
+                title: "Layout",
+                hasCustomTitle: false,
+                workspaceRoot: "/repo",
+                defaultModelSelection: null,
+                defaultThreadEnvMode: null,
+                autoPull: false,
+                faviconPath: null,
+                projectIcon: null,
+                scripts: [],
+                trackedFolders: [],
+                pinnedAt: null,
+                archivedAt: null,
+                createdAt: "2026-01-05T00:00:00.000Z",
+                updatedAt: "2026-01-05T00:00:00.000Z",
+                deletedAt: null,
+              }),
+          }),
           Layer.mock(TaskFolders.TaskFolders)({
             layoutCommands: () => Effect.succeed({ commands: [{ ...approval, approved: true }] }),
           }),
@@ -3349,7 +3457,7 @@ it.effect(
       );
       assert.deepEqual(yield* requested([AuthTerminalOperateScope]), {
         exit: "Success",
-        recorded: [{ projectId, ...approval }],
+        recorded: [{ projectId, ...approval, projectRoot: "/repo" }],
       });
     }).pipe(
       Effect.provide(

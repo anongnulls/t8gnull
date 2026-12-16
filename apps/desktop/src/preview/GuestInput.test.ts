@@ -37,6 +37,21 @@ const makeGuest = ({
 };
 
 describe("preview guest input", () => {
+  it("passes only registered editing commands to the unfocused guest", async () => {
+    const guest = makeGuest({ focused: false });
+    await guest.send("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      key: "a",
+      commands: ["selectAll", "paste", "unsupported", "undo", "selectAll"],
+    });
+    const expression = guest.sendCommand.mock.calls.at(-1)?.[1]?.expression;
+    expect(expression).toContain(
+      'doc?.execCommand("selectAll");doc?.execCommand("undo");doc?.execCommand("selectAll");',
+    );
+    expect(expression).not.toContain("paste");
+    expect(expression).not.toContain("unsupported");
+  });
+
   it("types into an unfocused guest's own page, not the app's focused field", async () => {
     const guest = makeGuest({ focused: false });
     await guest.send("Input.insertText", { text: "pairing-code" });

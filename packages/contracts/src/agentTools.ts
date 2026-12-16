@@ -271,13 +271,13 @@ export type AgentMcpServers = typeof AgentMcpServers.Type;
 
 /** A name T3 accepts for a server an agent named `name`, unused among `taken`. */
 export function suggestMcpServerName(name: string, taken: ReadonlySet<string>): string {
-  const base =
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/^[^a-z]+/, "")
-      .replace(/-+$/, "")
-      .slice(0, MCP_SERVER_NAME_MAX_CHARS) || "server";
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[^a-z]+/, "");
+  let end = slug.length;
+  while (end > 0 && slug[end - 1] === "-") end--;
+  const base = slug.slice(0, Math.min(end, MCP_SERVER_NAME_MAX_CHARS)) || "server";
   const free = (candidate: string) =>
     !taken.has(candidate) && !RESERVED_MCP_SERVER_NAMES.has(candidate);
   if (free(base)) return base;

@@ -1,3 +1,4 @@
+import { WorktreeHandoffContinuation, WorktreeHandoffPreparation } from "./worktreeMcp.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import { withCompactShellWire } from "./orchestrationV2ShellWire.ts";
@@ -573,6 +574,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(GitRefName),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  worktreeHandoffContinuation: Schema.optional(WorktreeHandoffContinuation),
+  worktreeHandoffPreparation: Schema.optional(WorktreeHandoffPreparation),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
@@ -3818,6 +3821,9 @@ export const OrchestrationV2Command = Schema.Union([
     worktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     expectedWorktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     expectedBranch: Schema.optional(Schema.NullOr(GitRefName)),
+    /** Records a handoff decision independently of the executable continuation. */
+    worktreeHandoffContinuation: Schema.optional(WorktreeHandoffContinuation),
+    worktreeHandoffPreparation: Schema.optional(WorktreeHandoffPreparation),
     /** A message queued in the same commit, so a workspace change cannot settle the thread first. */
     continuation: Schema.optional(Schema.Struct({ messageId: MessageId, text: Schema.String })),
     /** Reject unless no message or run has landed on this thread. */

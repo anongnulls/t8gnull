@@ -26,6 +26,7 @@ import * as TaskFolders from "../workspace/TaskFolders.ts";
 export const layerNoTaskFolders = Layer.mock(TaskFolders.TaskFolders)({
   plan: () => Effect.succeed(null),
   find: () => Effect.succeed(null),
+  checkSubmodules: () => Effect.succeed(true),
 });
 
 export const layer = Layer.mergeAll(

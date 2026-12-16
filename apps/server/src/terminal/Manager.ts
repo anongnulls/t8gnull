@@ -206,9 +206,22 @@ class TerminalProcessSignalError extends Schema.TaggedError<TerminalProcessSigna
   }
 }
 
+interface TerminalWorkspace {
+  readonly worktreePath: string;
+  readonly onMissing: (
+    error: TerminalCwdNotFoundError,
+  ) => Effect.Effect<void, TerminalCwdNotFoundError | TerminalCwdStatError>;
+  readonly ensureReady: Effect.Effect<string, TerminalCwdStatError>;
+}
+
+// Resolve the workspace only when a request enters the open/restart path.
+// Both callbacks run under its workspace lease.
 export class TerminalCwdRecovery extends Context.Reference<
-  (error: TerminalCwdNotFoundError) => Effect.Effect<void, TerminalCwdNotFoundError>
->("t3/terminal/TerminalCwdRecovery", { defaultValue: () => (error) => Effect.fail(error) }) {}
+  Effect.Effect<
+    { readonly cwd: string; readonly workspace?: TerminalWorkspace } | undefined,
+    TerminalCwdStatError
+  >
+>("t3/terminal/TerminalCwdRecovery", { defaultValue: () => Effect.undefined }) {}
 
 export class TerminalManager extends Context.Service<
   TerminalManager,
@@ -357,6 +370,8 @@ interface TerminalSessionState {
   terminalId: string;
   cwd: string;
   worktreePath: string | null;
+  // A managed checkout may supply a workspace root even when the caller supplied null.
+  requestedWorktreePath: string | null | undefined;
   status: TerminalSessionStatus;
   pid: number | null;
   history: BoundedTerminalHistory;
@@ -3094,7 +3109,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     );
   });
 
-  const assertValidCwd = Effect.fn("terminal.assertValidCwd")(function* (cwd: string) {
+  const assertValidCwd = Effect.fn("terminal.assertValidCwd")(function* (
+    cwd: string,
+    workspace: TerminalWorkspace | undefined,
+  ) {
     const stat = fileSystem.stat(cwd).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>
@@ -3106,14 +3124,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const stats = yield* stat.pipe(
       Effect.catchTags({
         TerminalCwdNotFoundError: (error) =>
-          Effect.flatMap(TerminalCwdRecovery, (recover) =>
-            recover(error).pipe(Effect.andThen(stat)),
-          ),
+          workspace ? workspace.onMissing(error).pipe(Effect.andThen(stat)) : Effect.fail(error),
       }),
     );
     if (stats.type !== "Directory") {
       return yield* new TerminalCwdNotDirectoryError({ cwd });
     }
+    return workspace ? yield* workspace.ensureReady : cwd;
   });
 
   const getSession = Effect.fn("terminal.getSession")(function* (
@@ -3899,14 +3916,25 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     }).pipe(Effect.ignoreCause({ log: true })),
   );
 
+  const sameEnvironment = (
+    session: TerminalSessionState,
+    env: Record<string, string> | null,
+    unset: ReadonlyArray<string>,
+  ) =>
+    Equal.equals(session.runtimeEnv, env) &&
+    session.runtimeUnsetEnv.join("\0") === unset.join("\0");
+
   const openWithWorkspaceLease = Effect.fn("terminal.openLocked")(function* (
     requestedInput: TerminalOpenInput & LaunchEnvironmentUnset,
+    workspace: TerminalWorkspace | undefined,
   ) {
     const terminalId = requestedInput.terminalId;
-    yield* assertValidCwd(requestedInput.cwd);
 
     const sessionKey = toSessionKey(requestedInput.threadId, terminalId);
-    const input = withSharedGrid(sessionKey, requestedInput);
+    const input = withSharedGrid(
+      sessionKey,
+      workspace ? { ...requestedInput, worktreePath: workspace.worktreePath } : requestedInput,
+    );
     // A reopen can await history writes while its session still appears inactive.
     const existing = yield* Effect.acquireRelease(
       modifyManagerState((state) => {
@@ -3922,6 +3950,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         }),
     );
     if (!existing) {
+      const cwd = yield* assertValidCwd(input.cwd, workspace);
       yield* flushPersist(input.threadId, terminalId);
       const inherited = yield* readHistory(input.threadId, terminalId);
       const history = new BoundedTerminalHistory(
@@ -3938,8 +3967,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       const session: TerminalSessionState = {
         threadId: input.threadId,
         terminalId,
-        cwd: input.cwd,
+        cwd,
         worktreePath: input.worktreePath ?? null,
+        requestedWorktreePath: requestedInput.worktreePath,
         status: "starting",
         pid: null,
         history,
@@ -3986,7 +4016,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           startSession(
             session,
             {
-              cwd: input.cwd,
+              cwd,
               ...(input.worktreePath !== undefined ? { worktreePath: input.worktreePath } : {}),
               cols,
               rows,
@@ -4000,15 +4030,11 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     }
 
     const liveSession = existing;
-    if (input.stopOnSettle !== undefined) liveSession.stopOnSettle = input.stopOnSettle;
     const nextRuntimeEnv = normalizedRuntimeEnv(input.env);
     const nextRuntimeUnsetEnv = normalizedRuntimeUnsetEnv(input.unsetEnv, platform);
-    const currentRuntimeEnv = liveSession.runtimeEnv;
     const targetCols = input.cols ?? liveSession.cols;
     const targetRows = input.rows ?? liveSession.rows;
-    const runtimeEnvChanged =
-      !Equal.equals(currentRuntimeEnv, nextRuntimeEnv) ||
-      liveSession.runtimeUnsetEnv.join("\0") !== nextRuntimeUnsetEnv.join("\0");
+    const runtimeEnvChanged = !sameEnvironment(liveSession, nextRuntimeEnv, nextRuntimeUnsetEnv);
     const nextWorktreePath =
       input.worktreePath !== undefined ? (input.worktreePath ?? null) : liveSession.worktreePath;
     const launchContextChanged =
@@ -4016,9 +4042,15 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       runtimeEnvChanged ||
       liveSession.worktreePath !== nextWorktreePath;
 
+    const cwd =
+      launchContextChanged || !liveSession.process
+        ? yield* assertValidCwd(input.cwd, workspace)
+        : input.cwd;
+    liveSession.requestedWorktreePath = requestedInput.worktreePath;
+    if (input.stopOnSettle !== undefined) liveSession.stopOnSettle = input.stopOnSettle;
     if (launchContextChanged) {
       yield* stopProcess(liveSession);
-      liveSession.cwd = input.cwd;
+      liveSession.cwd = cwd;
       liveSession.worktreePath = nextWorktreePath;
       liveSession.runtimeEnv = nextRuntimeEnv;
       liveSession.runtimeUnsetEnv = nextRuntimeUnsetEnv;
@@ -4046,7 +4078,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       yield* startSession(
         liveSession,
         {
-          cwd: input.cwd,
+          cwd,
           worktreePath: liveSession.worktreePath,
           cols: targetCols,
           rows: targetRows,
@@ -4063,17 +4095,48 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return liveSession;
   });
 
-  const openLocked = (
+  const openLocked = Effect.fnUntraced(function* (
     input: TerminalOpenInput & LaunchEnvironmentUnset,
     supportsSnapshotSequenceState?: boolean,
-  ) =>
-    withWorkspaceLease(
-      path.resolve(input.worktreePath ?? input.cwd),
-      openWithWorkspaceLease(input).pipe(
+  ) {
+    // Reusing a live PTY needs neither recovery nor a registry lookup. Return its
+    // snapshot here so an exit can never turn this path into an unchecked spawn.
+    const live = Option.getOrUndefined(yield* getSession(input.threadId, input.terminalId));
+    if (
+      live?.status === "running" &&
+      (input.worktreePath === undefined ||
+        input.worktreePath === live.requestedWorktreePath ||
+        input.worktreePath === live.worktreePath) &&
+      sameEnvironment(
+        live,
+        normalizedRuntimeEnv(input.env),
+        normalizedRuntimeUnsetEnv(input.unsetEnv, platform),
+      ) &&
+      (live.cwd === input.cwd ||
+        live.cwd ===
+          (yield* fileSystem.realPath(input.cwd).pipe(Effect.orElseSucceed(() => undefined)))) &&
+      live.process
+    ) {
+      const grid = withSharedGrid(toSessionKey(input.threadId, input.terminalId), input);
+      const cols = grid.cols ?? live.cols;
+      const rows = grid.rows ?? live.rows;
+      if (cols !== live.cols || rows !== live.rows)
+        yield* resizeSession(live, live.process, cols, rows);
+      if (input.stopOnSettle !== undefined) live.stopOnSettle = input.stopOnSettle;
+      return snapshot(live, supportsSnapshotSequenceState);
+    }
+    const resolve = yield* TerminalCwdRecovery;
+    const resolved = yield* resolve;
+    const workspace = resolved?.workspace;
+    const launch = { ...input, cwd: resolved?.cwd ?? input.cwd };
+    return yield* withWorkspaceLease(
+      path.resolve(workspace?.worktreePath ?? launch.worktreePath ?? launch.cwd),
+      openWithWorkspaceLease(launch, workspace).pipe(
         Effect.scoped,
         Effect.map((session) => snapshot(session, supportsSnapshotSequenceState)),
       ),
     );
+  });
 
   const open: TerminalManager["Service"]["open"] = (input, options) =>
     withThreadLock(

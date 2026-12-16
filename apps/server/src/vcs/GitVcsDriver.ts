@@ -67,6 +67,8 @@ export interface ExecuteGitInput {
   /** With appendTruncationMarker, line callbacks continue beyond the buffer cap for progress-only consumers. */
   readonly keepLineCallbacksAfterTruncation?: boolean;
   readonly progress?: ExecuteGitProgress;
+  /** Runs once after checkout preflight succeeds and before Git can update any files. */
+  readonly beforeCheckout?: Effect.Effect<void, GitCommandError>;
   /** Writes .git/config, which every worktree shares and Git locks without waiting. */
   readonly writesSharedConfig?: boolean;
   /** A push: the one command `RepositoryHooks` "approved-push" lets run the repository's hooks. */
@@ -145,6 +147,8 @@ export interface ExecuteGitProgress {
 }
 
 export interface CreateWorktreeProgress {
+  /** During recovery, the repository, registration and branch match. Locks or partial files may still prevent checkout. */
+  readonly onRegistrationVerified?: (worktreePath: string) => Effect.Effect<void, GitCommandError>;
   /**
    * Runs uninterruptibly once the worktree exists; from then on the caller owns its cleanup.
    * For new-branch calls on Git supporting add --reason, cancellation before the claim removes what it made.
@@ -167,6 +171,8 @@ export interface CreateWorktreeProgress {
 }
 
 export interface CreateWorktreeOptions {
+  /** Resume only the verified, still-empty registration for this exact path and branch. */
+  readonly resumeRegistration?: boolean;
   readonly progress?: CreateWorktreeProgress;
   /** Null or omitted defers to the checkout's t3.json. */
   readonly submodules?: WorktreeSubmodules | null;

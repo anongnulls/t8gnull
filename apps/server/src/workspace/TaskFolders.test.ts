@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  GitCommandError,
   type ManagedPolicyDocument,
   type ProjectTrackedFolder,
   T3_PROJECT_FILE_NAME,
@@ -15,10 +16,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { PreparingThread } from "../vcs/threadCheckout.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import {
@@ -29,6 +32,7 @@ import {
   type TaskFoldersTestState,
 } from "./TaskFolders.testkit.ts";
 
+const isGitCommandError = Schema.is(GitCommandError);
 const threadId = ThreadId.make("thread:task-folders");
 
 const layerFor = (state: TaskFoldersTestState, policy?: ManagedPolicyDocument) =>
@@ -95,7 +99,7 @@ const create = Effect.fnUntraced(function* (
 });
 
 const withHost =
-  (layoutCommandsOptIn: boolean) =>
+  (layoutCommandsOptIn: boolean, settings?: TaskFoldersTestState["settings"]) =>
   <A, E>(
     test: (
       state: TaskFoldersTestState,
@@ -107,6 +111,7 @@ const withHost =
       trackedFolders: [],
       thread: null,
       layoutCommandsOptIn,
+      settings,
     };
     return test(state).pipe(Effect.provide(layerFor(state, policy)), Effect.scoped);
   };
@@ -800,6 +805,306 @@ it.live("gives every repository one branch name when one of them already has it"
       );
     }),
   ),
+);
+
+it.live(
+  "checks submodules using the original repository's project override and rejects malformed declarations",
+  () =>
+    withHost(false, { projectSettingsOverrides: { [projectId]: { worktreeSubmodules: "none" } } })(
+      (state) =>
+        Effect.gen(function* () {
+          const { fileSystem, path, tmp, run, repository } = yield* fixture;
+          const project = yield* repository("shop");
+          state.workspaceRoot = project;
+          const worktreePath = path.join(tmp, "pending");
+          const taskFolders = yield* TaskFolders.TaskFolders;
+          yield* fileSystem.writeFileString(
+            path.join(project, ".gitmodules"),
+            '[submodule "shared"]\n  path = shared\n  url = ../shared\n',
+          );
+          yield* run(project, "add", ".gitmodules");
+          yield* run(
+            project,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            yield* run(project, "rev-parse", "HEAD"),
+            "shared",
+          );
+          yield* run(project, "commit", "-m", "add submodule");
+          yield* run(project, "worktree", "add", "-b", "feature", worktreePath);
+          assert.isTrue(yield* taskFolders.checkSubmodules(worktreePath, project));
+          assert.isFalse(yield* taskFolders.checkSubmodules(worktreePath));
+          assert.isFalse(yield* fileSystem.exists(path.join(worktreePath, "shared", ".git")));
+          yield* fileSystem.writeFileString(path.join(worktreePath, ".gitmodules"), "[invalid");
+          yield* run(
+            worktreePath,
+            "commit",
+            "--only",
+            "-m",
+            "malformed declaration",
+            "--",
+            ".gitmodules",
+          );
+          assert.isFalse(yield* taskFolders.checkSubmodules(worktreePath));
+        }),
+    ),
+);
+
+it.live.each([
+  "missing file",
+  "wrong path",
+  "partial",
+  "recursive",
+  "none",
+  "top-level",
+  "stale",
+] as const)("checks unmapped gitlinks in HEAD with %s", (scenario) =>
+  withHost(false, {
+    worktreeSubmodules: scenario === "none" || scenario === "top-level" ? scenario : "recursive",
+  })(() =>
+    Effect.gen(function* () {
+      const { fileSystem, path, run, repository } = yield* fixture;
+      const project = yield* repository("shop");
+      const nested = scenario === "recursive" || scenario === "top-level";
+      const target = nested ? yield* repository("shop/child") : project;
+      const addLink = (folder: string, link: string, oid: string) =>
+        run(folder, "update-index", "--add", "--cacheinfo", "160000", oid, link);
+      if (scenario !== "missing file") {
+        yield* fileSystem.writeFileString(
+          path.join(target, ".gitmodules"),
+          '[submodule "old"]\n  path = deps/old\n  url = ../old\n',
+        );
+        yield* run(target, "add", ".gitmodules");
+      }
+      if (scenario === "partial") {
+        const library = yield* repository("shop/deps/old");
+        yield* addLink(project, "deps/old", yield* run(library, "rev-parse", "HEAD"));
+      }
+      if (scenario !== "stale")
+        yield* addLink(target, "deps/lib", yield* run(target, "rev-parse", "HEAD"));
+      yield* run(target, "commit", "-m", "record dependencies");
+      if (nested) {
+        yield* fileSystem.writeFileString(
+          path.join(project, ".gitmodules"),
+          '[submodule "child"]\n  path = child\n  url = ../child\n',
+        );
+        yield* run(project, "add", ".gitmodules");
+        yield* addLink(project, "child", yield* run(target, "rev-parse", "HEAD"));
+        yield* run(project, "commit", "-m", "add child");
+      }
+      const taskFolders = yield* TaskFolders.TaskFolders;
+      assert.equal(
+        yield* taskFolders.checkSubmodules(project),
+        ["none", "top-level", "stale"].includes(scenario),
+      );
+      assert.isFalse(yield* fileSystem.exists(path.join(target, "deps/lib/.git")));
+    }),
+  ),
+);
+
+it.live.each(["top-level", "recursive", "none"] as const)(
+  "checks the selected gitlink revision at the requested depth with %s",
+  (mode) =>
+    withHost(false, { worktreeSubmodules: mode })(() =>
+      Effect.gen(function* () {
+        const { fileSystem, path, run, repository } = yield* fixture;
+        const project = yield* repository("shop");
+        const child = yield* repository("shop/child");
+        const grandchild = yield* repository("shop/child/lib");
+        const link = (parent: string, name: string, revision: string) =>
+          Effect.gen(function* () {
+            yield* fileSystem.writeFileString(
+              path.join(parent, ".gitmodules"),
+              '[submodule "dep"]\n  path = ' + name + "\n  url = ../dep\n",
+            );
+            yield* run(parent, "add", ".gitmodules");
+            yield* run(parent, "update-index", "--add", "--cacheinfo", "160000", revision, name);
+            yield* run(parent, "commit", "-m", "select dependency");
+            return yield* run(parent, "rev-parse", "HEAD");
+          });
+        const libTip = yield* run(grandchild, "rev-parse", "HEAD");
+        const childTip = yield* link(child, "lib", libTip);
+        yield* link(project, "child", childTip);
+        // Exercise both embedded .git directories and standard submodule gitfiles.
+        if (mode === "recursive") yield* run(project, "submodule", "absorbgitdirs");
+        const folders = yield* TaskFolders.TaskFolders;
+        const ready = () => folders.checkSubmodules(project);
+        assert.isTrue(yield* ready());
+        yield* run(child, "commit", "--allow-empty", "-m", "different child revision");
+        assert.equal(yield* ready(), mode === "none");
+        assert.notEqual(yield* run(child, "rev-parse", "HEAD"), childTip);
+        yield* run(child, "checkout", "--detach", childTip);
+        yield* run(grandchild, "commit", "--allow-empty", "-m", "different nested revision");
+        assert.equal(yield* ready(), mode !== "recursive");
+        assert.notEqual(yield* run(grandchild, "rev-parse", "HEAD"), libTip);
+        yield* run(grandchild, "checkout", "--detach", libTip);
+        assert.isTrue(yield* ready());
+      }),
+    ),
+);
+
+it.live.each(["symlink", "commondir"] as const)(
+  "excludes a separate Git directory from the unborn exception: %s",
+  (layout) =>
+    withState(() =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, run, repository } = yield* fixture;
+        const project = yield* repository("shop");
+        const linked = path.join(tmp, "pending");
+        yield* run(project, "worktree", "add", "--no-checkout", "-b", "feature", linked);
+        yield* run(linked, "symbolic-ref", "HEAD", "refs/heads/unborn");
+        const admin = yield* run(linked, "rev-parse", "--absolute-git-dir");
+        const gitDir = path.join(linked, ".git");
+        yield* fileSystem.remove(gitDir);
+        if (layout === "symlink") yield* fileSystem.symlink(admin, gitDir);
+        else {
+          yield* fileSystem.makeDirectory(gitDir);
+          yield* fileSystem.writeFileString(
+            path.join(gitDir, "commondir"),
+            path.join(project, ".git") + "\n",
+          );
+          yield* fileSystem.writeFileString(path.join(gitDir, "HEAD"), "ref: refs/heads/unborn\n");
+        }
+        assert.equal(yield* run(linked, "symbolic-ref", "HEAD"), "refs/heads/unborn");
+        const folders = yield* TaskFolders.TaskFolders;
+        assert.isFalse(yield* folders.checkSubmodules(linked, { projectId, allowUnborn: true }));
+      }),
+    ),
+);
+
+it.live(
+  "distinguishes an unborn standalone branch from incomplete linked or damaged checkouts",
+  () =>
+    withState(() =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, run, repository } = yield* fixture;
+        const project = yield* repository("shop");
+        const folders = yield* TaskFolders.TaskFolders;
+        const ready = (target: string) =>
+          folders.checkSubmodules(target, { projectId, allowUnborn: true });
+        const linked = path.join(tmp, "pending");
+        yield* run(project, "worktree", "add", "--no-checkout", "-b", "feature", linked);
+        assert.isFalse(yield* ready(linked));
+        yield* run(linked, "symbolic-ref", "HEAD", "refs/heads/unborn");
+        assert.isFalse(yield* ready(linked));
+        assert.isTrue(yield* ready(project));
+        const head = yield* run(project, "rev-parse", "HEAD");
+        const tree = yield* run(project, "rev-parse", "HEAD^{tree}");
+        const gitDir = path.join(project, ".git");
+        const object = path.join(gitDir, "objects", head.slice(0, 2), head.slice(2));
+        yield* fileSystem.remove(object);
+        assert.isFalse(yield* ready(project));
+        yield* fileSystem.writeFileString(path.join(gitDir, "refs", "heads", "main"), "broken\n");
+        assert.isFalse(yield* ready(project));
+        // A tree object can satisfy ls-tree without being a valid commit.
+        yield* fileSystem.writeFileString(path.join(gitDir, "HEAD"), tree + "\n");
+        assert.isFalse(yield* ready(project));
+        yield* fileSystem.writeFileString(path.join(gitDir, "HEAD"), "invalid\n");
+        assert.isFalse(yield* ready(project));
+      }),
+    ),
+);
+
+it.live("defers missing and unpopulated checkouts even without submodules", () =>
+  withState(() =>
+    Effect.gen(function* () {
+      const { path, tmp, run, repository } = yield* fixture;
+      const project = yield* repository("shop");
+      const worktreePath = path.join(tmp, "pending");
+      const taskFolders = yield* TaskFolders.TaskFolders;
+      assert.isFalse(yield* taskFolders.checkSubmodules(worktreePath, project));
+      yield* run(project, "worktree", "add", "--no-checkout", "-b", "feature", worktreePath);
+      assert.isFalse(yield* taskFolders.checkSubmodules(worktreePath, project));
+      yield* run(worktreePath, "checkout");
+      assert.isTrue(yield* taskFolders.checkSubmodules(worktreePath, project));
+    }),
+  ),
+);
+
+it.live.each(["missing start", "missing sparse patterns"] as const)(
+  "keeps a concurrent branch after refusing checkout with %s",
+  (reason) =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, run, repository } = yield* fixture;
+        const project = yield* repository("shop");
+        if (reason === "missing sparse patterns") {
+          yield* fileSystem.writeFileString(
+            path.join(project, T3_PROJECT_FILE_NAME),
+            JSON.stringify({ worktreeSparsePatternsPath: "missing-patterns" }),
+          );
+          yield* run(project, "add", T3_PROJECT_FILE_NAME);
+          yield* run(project, "commit", "-m", "reference missing sparse patterns");
+        }
+        state.workspaceRoot = project;
+        state.trackedFolders = tracked(yield* repository("api"));
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const plan = yield* taskFolders.plan({ projectId });
+        assert.isNotNull(plan);
+        const error = yield* taskFolders
+          .create({
+            plan: plan!,
+            branch: "feature",
+            projectStart: {
+              refName: reason === "missing start" ? "missing" : "main",
+              baseRefName: "main",
+            },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+            onClaimed: () => run(project, "branch", "feature").pipe(Effect.orDie, Effect.asVoid),
+          })
+          .pipe(Effect.provideService(PreparingThread, true), Effect.flip);
+        if (reason === "missing sparse patterns") assert.include(error.detail, "missing-patterns");
+        else
+          assert.equal(
+            isGitCommandError(error.cause) && error.cause.operation,
+            "GitVcsDriver.createWorktree.resolveStart",
+          );
+        assert.equal(
+          yield* run(project, "rev-parse", "feature"),
+          yield* run(project, "rev-parse", "main"),
+        );
+      }),
+    ),
+);
+
+it.live.each(["project", "tracked"] as const)(
+  "keeps the moved %s branch when checkout verification fails",
+  (target) =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { run, repository, worktreeCount } = yield* fixture;
+        const project = yield* repository("shop");
+        const api = yield* repository("api");
+        state.workspaceRoot = project;
+        state.trackedFolders = tracked(api);
+        const changed = target === "project" ? project : api;
+        let advanced = "";
+        state.afterCheckout = (cwd, worktreePath) =>
+          cwd === changed
+            ? Effect.gen(function* () {
+                yield* run(worktreePath, "commit", "--allow-empty", "-m", "concurrent change");
+                advanced = yield* run(worktreePath, "rev-parse", "HEAD");
+                return yield* new GitCommandError({
+                  operation: "GitVcsDriver.createWorktree.lockHead",
+                  cwd,
+                  command: "git checkout",
+                  detail: "The branch moved before checkout.",
+                });
+              })
+            : Effect.void;
+
+        yield* create("feature").pipe(Effect.flip);
+        assert.isNotEmpty(advanced);
+        assert.equal(yield* run(changed, "rev-parse", "feature"), advanced);
+        assert.equal(yield* worktreeCount(project), 1);
+        assert.equal(yield* worktreeCount(api), 1);
+        if (target === "tracked")
+          assert.equal(yield* run(project, "branch", "--format=%(refname:short)"), "main");
+      }),
+    ),
 );
 
 it.live("removes what it created when one repository fails", () =>

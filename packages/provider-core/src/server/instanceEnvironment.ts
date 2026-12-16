@@ -9,6 +9,7 @@ import * as NodePath from "node:path";
 import type { ProviderInstanceEnvironment } from "@t3tools/contracts";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import { BRAND, buildBareChildEnv, isAmbientAuthAllowed } from "@t3tools/shared/brand";
+import { trimEndChars } from "@t3tools/shared/String";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   vendorCliInstallDirectories,
@@ -46,11 +47,11 @@ export interface IsolatedProviderPaths {
 }
 
 function sanitizeProviderSlug(driver: string): string {
-  const cleaned = driver
+  const slug = driver
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9._-]+/gu, "-")
-    .replace(/^-+|-+$/gu, "");
+    .replace(/[^a-z0-9._-]+/gu, "-");
+  const cleaned = trimEndChars(slug.replace(/^-+/u, ""), "-");
   return cleaned.length > 0 && cleaned !== "." && cleaned !== ".." ? cleaned : "provider";
 }
 
@@ -253,7 +254,7 @@ function prependPathEntries(
   const delimiter = windows ? ";" : ":";
   const normalize = (entry: string) => {
     const path = windows ? entry.replaceAll("\\", "/").toLowerCase() : entry;
-    return path.replace(/\/+$/u, "");
+    return trimEndChars(path, "/");
   };
   // Promote existing entries with their original spelling and preserve unrelated PATH entries.
   const entries = current.split(delimiter);

@@ -3902,6 +3902,44 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect(
+    "keeps historical worktree setup origins across shared bindings and metadata changes",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.make("thread:shared");
+        const now = DateTime.formatIso(yield* DateTime.now);
+        const record = (
+          id: string,
+          version: number,
+          command: string,
+          worktreePath: string,
+          createdBy = "user",
+        ) =>
+          sql`INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type, command_id,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (
+          ${"event:" + command}, 'thread', ${id}, ${version}, 'thread.metadata-updated', ${command},
+          ${now}, 'server', ${JSON.stringify({ worktreePath, createdBy })}, '{}', 2
+        )`;
+        assert.deepEqual(yield* store.getWorktreeSetupOrigins(threadId), []);
+        yield* record("thread:owner", 1, "command:mcp:session:worktree-handoff:1", "/work/shared");
+        yield* record("thread:owner", 2, "command:title", "/work/other");
+        yield* record(threadId, 1, "command:launch:workspace", "/work/shared");
+        yield* record(threadId, 2, "command:rename", "/work/no-setup");
+        yield* record(threadId, 3, "command:agent:workspace", "/work/agent", "agent");
+        assert.sameDeepMembers(
+          [...(yield* store.getWorktreeSetupOrigins(threadId))],
+          [
+            { worktreePath: "/work/shared", handoff: true },
+            { worktreePath: "/work/shared", handoff: false },
+          ],
+        );
+      }),
+  );
+
   it.effect("reads a fixed SQL turn-item window for long histories and repeated clients", () =>
     Effect.gen(function* () {
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -11970,13 +12008,15 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         )).map((row) => row.detail);
         assert.isTrue(
           plan.some((detail) =>
-            detail.includes("USING INDEX orchestration_v2_projection_runs_delegated_delivery_idx"),
+            /USING (?:COVERING )?INDEX orchestration_v2_projection_runs_delegated_delivery_idx\b/.test(
+              detail,
+            ),
           ),
           `Expected delegated delivery partial index in awareness catch-up query, got: ${plan.join(" | ")}`,
         );
         assert.isTrue(
           plan.some((detail) =>
-            /USING INDEX orchestration_v2_projection_runs_last_executed_idx \(thread_id=\? AND <expr>=\? AND completed_at>\?\)/.test(
+            /USING (?:COVERING )?INDEX orchestration_v2_projection_runs_last_executed_idx \(thread_id=\? AND <expr>=\? AND completed_at>\?\)/.test(
               detail,
             ),
           ),
@@ -12332,7 +12372,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         )).map((row) => row.detail);
         assert.isTrue(
           providerThreadPlan.some((detail) =>
-            /USING INDEX orchestration_v2_projection_provider_threads_pending_tasks_idx \(thread_id=\?\)/.test(
+            /USING (?:COVERING )?INDEX orchestration_v2_projection_provider_threads_pending_tasks_idx \(thread_id=\?\)/.test(
               detail,
             ),
           ),

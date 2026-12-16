@@ -92,6 +92,7 @@ import {
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import { makeCheckSubmodules } from "../workspace/WorktreeSubmodules.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { createdPullRequestKey } from "./linkCreatedPullRequest.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -894,6 +895,7 @@ export const make = Effect.gen(function* () {
   const textGeneration = yield* TextGeneration.TextGeneration;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const projectSetupScriptRunner = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
+  const checkSubmodules = yield* makeCheckSubmodules;
   const random = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -4188,6 +4190,32 @@ export const make = Effect.gen(function* () {
         localBranches,
       );
 
+      const project = yield* projectSettingsFor(input).pipe(Effect.orElseSucceed(() => null));
+      let submodulesDeferred = false;
+      // Preserve a failed inspection during checkout. A reused worktree has no progress
+      // callback, so check the final tree even when its branch did not move.
+      const finishWorktree = Effect.fn("finishPullRequestWorktree")(function* (
+        worktreePath: string,
+        branch: string,
+        isOnPullRequestHead: boolean,
+        runSetup: boolean,
+      ) {
+        const ready =
+          !submodulesDeferred &&
+          (yield* checkSubmodules(
+            worktreePath,
+            project?.projectId ? { projectId: project.projectId } : input.cwd,
+          ));
+        if (ready && runSetup) yield* maybeRunSetupScript(worktreePath);
+        return {
+          pullRequest,
+          branch,
+          worktreePath,
+          isOnPullRequestHead,
+          ...(ready ? {} : { submodulesDeferred: true }),
+        };
+      });
+
       // Git refuses to move checked-out branches; advance reused checkouts from inside their worktree.
       const reuseExistingWorktree = Effect.fn("reuseExistingWorktree")(function* (
         worktreePath: string,
@@ -4287,16 +4315,12 @@ export const make = Effect.gen(function* () {
         );
 
         // Setup can disrupt other threads using this worktree; rerun only when the checkout moved.
-        if (refreshed.moved) {
-          yield* maybeRunSetupScript(worktreePath);
-        }
-
-        return {
-          pullRequest,
-          branch: localPullRequestBranch,
+        return yield* finishWorktree(
           worktreePath,
-          isOnPullRequestHead: refreshed.onTarget,
-        };
+          localPullRequestBranch,
+          refreshed.onTarget,
+          refreshed.moved,
+        );
       });
 
       const findLocalHeadBranch = Effect.fn("findLocalHeadBranch")(function* (cwd: string) {
@@ -4423,12 +4447,15 @@ export const make = Effect.gen(function* () {
             path: null,
           },
           {
-            ...(onWorktreeClaimed ? { progress: { onWorktreeClaimed } } : {}),
+            progress: {
+              ...(onWorktreeClaimed ? { onWorktreeClaimed } : {}),
+              onSubmodulesFinished: ({ ok }) =>
+                Effect.sync(() => {
+                  if (!ok) submodulesDeferred = true;
+                }),
+            },
             ...(yield* readWorktreeCreationSettings),
-            submodules: yield* projectSettingsFor(input).pipe(
-              Effect.map(({ settings }) => settings.worktreeSubmodules),
-              Effect.orElseSucceed(() => null),
-            ),
+            submodules: project?.settings.worktreeSubmodules ?? null,
           },
         );
       });
@@ -4473,13 +4500,12 @@ export const make = Effect.gen(function* () {
             Effect.asVoid,
           ),
         );
-        yield* maybeRunSetupScript(worktree.worktree.path);
-        return {
-          pullRequest,
-          branch: worktree.worktree.refName,
-          worktreePath: worktree.worktree.path,
+        return yield* finishWorktree(
+          worktree.worktree.path,
+          worktree.worktree.refName,
           isOnPullRequestHead,
-        };
+          true,
+        );
       }
 
       const settledHeadCommit =
@@ -4524,21 +4550,20 @@ export const make = Effect.gen(function* () {
         pullRequestWithRemoteInfo,
         worktree.worktree.refName,
       );
-      yield* maybeRunSetupScript(worktree.worktree.path);
-
-      return {
-        pullRequest,
-        branch: worktree.worktree.refName,
-        worktreePath: worktree.worktree.path,
-        // A same-repository pull request's branch carries the head branch's name, which another
-        // checkout of this repository can move between creating it and checking it out.
-        isOnPullRequestHead:
-          settledHeadCommit === null ||
-          (yield* gitCore.resolveCommit({ cwd: worktree.worktree.path, revision: "HEAD" }).pipe(
-            Effect.map((resolved) => resolved.commitSha === settledHeadCommit),
-            Effect.orElseSucceed(() => false),
-          )),
-      };
+      // A same-repository pull request's branch carries the head branch's name, which another
+      // checkout of this repository can move between creating it and checking it out.
+      const isOnPullRequestHead =
+        settledHeadCommit === null ||
+        (yield* gitCore.resolveCommit({ cwd: worktree.worktree.path, revision: "HEAD" }).pipe(
+          Effect.map((resolved) => resolved.commitSha === settledHeadCommit),
+          Effect.orElseSucceed(() => false),
+        ));
+      return yield* finishWorktree(
+        worktree.worktree.path,
+        worktree.worktree.refName,
+        isOnPullRequestHead,
+        true,
+      );
     }).pipe(
       Effect.tap((result) =>
         gitCore

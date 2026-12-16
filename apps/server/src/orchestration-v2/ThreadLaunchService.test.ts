@@ -67,6 +67,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import { requireWorktreeSubmodules } from "../workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
   approveLayoutCommands,
@@ -283,6 +284,10 @@ function makeHarness(options: HarnessOptions = {}) {
             });
           }),
         ).pipe(Layer.provide(layerThreadManagement));
+  const layerProjections = ProjectionStore.layer.pipe(
+    Layer.provide(NodeCrypto.layer),
+    Layer.provide(layerDatabase),
+  );
   const layerLaunch = ThreadLaunch.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -290,7 +295,7 @@ function makeHarness(options: HarnessOptions = {}) {
         layerLaunchThreads,
         layerReceipts,
         layerOrchestrator,
-        ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(layerDatabase)),
+        layerProjections,
         NodeServices.layer,
         IdAllocator.layer,
         options.getLaunchSettings === undefined
@@ -342,6 +347,7 @@ function makeHarness(options: HarnessOptions = {}) {
       layerRegistry,
       layerThreadManagement,
       layerTitleRegeneration,
+      layerProjections,
       layerOutbox,
       layerDatabase,
       layerExternalServices,
@@ -1299,6 +1305,97 @@ it.effect.each([
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect("prepares linked and local threads without invoking repository Git commands", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const git = yield* GitVcsDriver.GitVcsDriver;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "launch-checkout-" });
+    const output = yield* fs.makeTempDirectoryScoped({ prefix: "launch-worktrees-" });
+    const command = (...args: string[]) => git.execute({ operation: "launch-test", cwd, args });
+    yield* command("init", "-b", "main");
+    yield* command("config", "user.name", "Test");
+    yield* command("config", "user.email", "test@example.test");
+    yield* fs.writeFileString(`${cwd}/asset.txt`, "original\n");
+    yield* fs.writeFileString(`${cwd}/.gitattributes`, "asset.txt filter=asset\n");
+    yield* command("add", ".");
+    yield* command("commit", "-m", "initial");
+    const hook = `${cwd}/.git/hooks/post-checkout`;
+    yield* fs.writeFileString(hook, "#!/bin/sh\necho ran > hook-ran\n");
+    yield* fs.chmod(hook, 0o755);
+    yield* command("config", "hook.record.event", "post-checkout");
+    yield* command("config", "hook.record.command", "echo ran > configured-hook-ran");
+    yield* command("config", "core.fsmonitor", "echo ran > monitor-ran");
+    yield* command("config", "filter.asset.smudge", "sed s/original/filtered/g");
+    yield* command("config", "filter.asset.clean", "echo ran > clean-ran; cat");
+    yield* command("config", "diff.external", "echo ran > diff-ran");
+    const harness = makeHarness({
+      hasCommit: () => Effect.succeed(true),
+      createWorktree: (input, options) =>
+        git.createWorktree({ ...input, cwd, path: `${output}/${input.newRefName}` }, options),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      for (const branch of ["linked", "local"]) {
+        if (branch === "local") {
+          // A branch-specific include becomes visible only after registering the new worktree.
+          yield* command("config", "--unset", "filter.asset.smudge");
+          yield* command(
+            "config",
+            "--file",
+            ".git/local.conf",
+            "filter.asset.smudge",
+            "sed s/original/changed/g",
+          );
+          yield* command("config", "includeIf.onbranch:local.path", "local.conf");
+        }
+        const launched = yield* launches.launch({
+          ...launchInput({
+            command: `launch:${branch}`,
+            thread: `thread:${branch}`,
+            message: "Start",
+            workspace: { type: "worktree", baseRef: "main", branch },
+          }),
+          ...(branch === "linked"
+            ? {
+                createdBy: "agent" as const,
+                creationSource: "mcp" as const,
+                linkOrigin: {
+                  sessionId: "mcp-session:linked",
+                  label: "Linked laptop",
+                  access: "auto-accept-edits" as const,
+                },
+              }
+            : {}),
+        });
+        const projection = yield* preparationSettled(launched.threadId);
+        assert.equal(projection.runs[0]?.status, "starting");
+        const worktree = `${output}/${branch}`;
+        assert.equal(projection.thread.worktreePath, worktree);
+        assert.equal(yield* fs.readFileString(`${worktree}/asset.txt`), "original\n");
+        for (const file of [
+          "hook-ran",
+          "configured-hook-ran",
+          "monitor-ran",
+          "clean-ran",
+          "diff-ran",
+        ]) {
+          assert.isFalse(yield* fs.exists(`${worktree}/${file}`), file);
+          assert.isFalse(yield* fs.exists(`${cwd}/${file}`), file);
+        }
+      }
+      assert.equal(harness.createWorktree.mock.calls.length, 2);
+    }).pipe(Effect.provide(harness.layer));
+  }).pipe(
+    Effect.provide(
+      GitVcsDriver.layer.pipe(
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "launch-safe-git-" })),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+    Effect.scoped,
+  ),
+);
+
 it.effect.each(["stable", "upstream/release"])(
   "launches from %s with the fetched commit and remote PR base",
   (baseRef) =>
@@ -1387,6 +1484,173 @@ it.effect.each(["stable", "upstream/release"])(
         ),
       ),
     ),
+);
+
+const deferredCheckoutScenarios = [
+  "single",
+  "explicit temporary",
+  "generated",
+  "task generated",
+  "task project",
+  "task child",
+  "disabled",
+  "without message",
+] as const;
+
+it.effect.each(deferredCheckoutScenarios)(
+  "holds preparation for deferred submodules in a %s checkout",
+  (scenario) => {
+    const worktreePath = "/repo-worktrees/feature";
+    const branch = scenario === "explicit temporary" ? "t3/abcdef01" : "feature";
+    const child = {
+      name: "child",
+      worktreePath: worktreePath + "/child",
+      repositoryPath: "/child",
+    };
+    const plan = {
+      projectId,
+      projectRoot: project.workspaceRoot,
+      projectIsRepository: true,
+      anchor: project.workspaceRoot,
+      repositories: [],
+      trackedRepositories: [child.repositoryPath],
+      laysOutFolder: false,
+    };
+    const folder = {
+      projectId,
+      root: worktreePath,
+      projectPath: worktreePath,
+      projectRoot: project.workspaceRoot,
+      projectIsWorktree: true,
+      anchor: plan.anchor,
+      repositories: [child],
+    };
+    const task = scenario.startsWith("task");
+    const automatic = scenario.endsWith("generated");
+    const taskRename = vi.fn(() => Effect.succeed({ branch: "generated-branch" }));
+    const waiting = scenario === "task child" ? child.worktreePath : worktreePath;
+    let initialized = false;
+    const harness = makeHarness({
+      createWorktree: (input, options) =>
+        Effect.gen(function* () {
+          const progress = options?.progress;
+          if (scenario === "disabled")
+            yield* progress?.onSubmodulesDisabled?.({ source: "settings" }) ?? Effect.void;
+          else
+            yield* (
+              progress?.onSubmodulesFinished?.({ ok: false, detail: "deferred" }) ?? Effect.void
+            );
+          return { worktree: { path: worktreePath, refName: input.newRefName!, headSha: "abc" } };
+        }),
+      taskFolders: Layer.mock(TaskFolders.TaskFolders)({
+        plan: () => Effect.succeed(task ? plan : null),
+        renameBranch: taskRename,
+        find: () => Effect.succeed(task ? folder : null),
+        checkSubmodules: (path) => Effect.succeed(path !== waiting || initialized),
+        create: (input) =>
+          Effect.gen(function* () {
+            yield* input.onClaimed?.(folder, input.branch) ?? Effect.void;
+            const progress =
+              scenario === "task child" ? input.repositoryProgress : input.projectProgress;
+            yield* (
+              progress?.onSubmodulesFinished?.({ ok: false, detail: "deferred" }) ?? Effect.void
+            );
+            // A ready sibling cannot undo another checkout's deferral.
+            yield* (
+              input.repositoryProgress?.onSubmodulesFinished?.({ ok: true, detail: null }) ??
+              Effect.void
+            );
+            return {
+              taskFolder: folder,
+              branch: input.branch,
+              laidOutByProject: false,
+              repositoriesStartedFromOrigin: false,
+            };
+          }),
+      }),
+    });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const { threadId } = yield* launches.launch(
+        launchInput({
+          command: "launch:deferred",
+          thread: "thread:deferred",
+          ...(scenario === "without message" ? {} : { message: "Start" }),
+          workspace: { type: "worktree", baseRef: "main", ...(automatic ? {} : { branch }) },
+        }),
+      );
+      if (scenario === "without message") {
+        const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        yield* tracker.stream(threadId).pipe(
+          Stream.filter((snapshot) => snapshot?.phase === "failed"),
+          Stream.runHead,
+        );
+        assert.include((yield* tracker.get(threadId))?.error ?? "", "submodules");
+        const projection = yield* threads.getThreadProjection(threadId);
+        assert.equal(projection.thread.worktreePath, worktreePath);
+        assert.isEmpty(projection.runs);
+        assert.isEmpty(harness.runSetup.mock.calls);
+        return;
+      }
+      const projection = yield* preparationSettled(threadId);
+      assert.equal(projection.thread.worktreePath, worktreePath);
+      if (scenario === "task project") {
+        // Looking up the task by child must not skip the primary checkout.
+        const folders = yield* TaskFolders.TaskFolders;
+        const blocked = yield* requireWorktreeSubmodules(
+          folders,
+          child.worktreePath,
+          child.repositoryPath,
+        ).pipe(Effect.result);
+        assert.equal(blocked._tag, "Failure");
+      }
+      if (scenario === "single") {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        assert.deepInclude(yield* store.getWorktreeSetupOrigins(threadId), {
+          worktreePath,
+          handoff: false,
+        });
+      }
+      if (scenario === "disabled") {
+        assert.equal(projection.runs[0]?.status, "starting");
+        assert.lengthOf(harness.runSetup.mock.calls, 1);
+        return;
+      }
+      assert.equal(projection.runs[0]?.status, "failed");
+      assert.include(
+        projection.turnItems.find((item) => item.type === "error")?.failure.message ?? "",
+        "submodules",
+      );
+      assert.isEmpty(harness.runSetup.mock.calls);
+      assert.isEmpty(harness.removeWorktree.mock.calls);
+      for (const ready of [false, true]) {
+        initialized = ready;
+        const afterSequence = yield* threads.getThreadEventSequence(threadId);
+        yield* launches.retryPreparation({
+          commandId: CommandId.make(ready ? "retry:ready" : "retry:waiting"),
+          threadId,
+          runId: projection.runs[0]!.id,
+        });
+        yield* threads.streamStoredEventsFrom({ threadId, afterSequence }).pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "run.updated" &&
+              (stored.commandId?.endsWith(":release") === true ||
+                stored.event.payload.status === "failed"),
+          ),
+          Stream.runHead,
+        );
+        const retried = yield* threads.getThreadProjection(threadId);
+        assert.equal(retried.thread.worktreePath, worktreePath);
+        assert.equal(retried.thread.branch, automatic ? "generated-branch" : branch);
+        assert.lengthOf(taskRename.mock.calls, automatic && task ? 1 : 0);
+        assert.lengthOf(harness.renameBranch.mock.calls, automatic && !task ? 1 : 0);
+        assert.equal(retried.runs[0]?.status, ready ? "starting" : "failed");
+        assert.lengthOf(harness.runSetup.mock.calls, ready ? 1 : 0);
+      }
+    }).pipe(Effect.provide(harness.layer));
+  },
 );
 
 it.effect("shows the fetch diagnosis when preparing a worktree from origin fails", () => {

@@ -18,12 +18,13 @@ export const WorktreeMcpHandoffInput = Schema.Struct({
   ),
   runSetupScript: Schema.optional(
     Schema.Boolean.annotate({
-      description: "Default true.",
+      description: "Enabled by default. Skipped if submodule preparation is deferred.",
     }),
   ),
   continuationPrompt: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(120_000)).annotate({
-      description: "Work to resume in the worktree next turn. Omitted: thread waits.",
+      description:
+        "Work to resume in the worktree next turn. The thread waits if omitted or submodule preparation is deferred.",
     }),
   ),
 });
@@ -68,14 +69,46 @@ export const WorktreeMcpHandoffResult = Schema.Struct({
   branch: GitRefName,
   baseRef: GitRefName,
   startedFromOrigin: Schema.Boolean,
+  submodulesDeferred: Schema.Boolean.annotate({
+    description:
+      "True if any checkout deferred submodule preparation. Setup and automatic continuation were skipped.",
+  }),
   setupScript: WorktreeMcpSetupScriptStatus,
   continuation: WorktreeMcpContinuationStatus,
   note: Schema.String,
 });
 export type WorktreeMcpHandoffResult = typeof WorktreeMcpHandoffResult.Type;
 
+/** Historical disposition only. This contains no message and never schedules a turn. */
+export const WorktreeHandoffContinuation = Schema.Literals([
+  "not-requested",
+  "scheduled",
+  "skipped-submodules",
+]);
+
+/** A snapshot of why setup did not run at handoff, never a permission or a pending task. */
+export const WorktreeHandoffPreparation = Schema.Union([
+  Schema.Struct({ submodulesDeferred: Schema.Literal(false) }),
+  Schema.Struct({
+    submodulesDeferred: Schema.Literal(true),
+    setup: Schema.Literals(["withheld", "opted-out", "restricted", "no-script", "unknown"]),
+  }),
+]);
+
 export const WorktreeMcpStatusResult = Schema.Struct({
+  handoffPreparation: Schema.optional(
+    WorktreeHandoffPreparation.annotate({
+      description:
+        "Historical submodule deferral at handoff. If setup was withheld, ask the operator to verify whether manual setup is still needed and authorized. This neither grants permission nor tracks completion. Absent for older or non-handoff bindings.",
+    }),
+  ),
   attached: Schema.Boolean,
+  handoffContinuation: Schema.optional(
+    WorktreeHandoffContinuation.annotate({
+      description:
+        "Continuation decision at handoff for this binding. Absent for older or non-handoff bindings. Scheduled does not imply completion.",
+    }),
+  ),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   branch: Schema.NullOr(GitRefName),
   projectWorkspaceRoot: TrimmedNonEmptyString,

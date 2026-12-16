@@ -4828,6 +4828,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (
       command.type === "thread.metadata.update" &&
+      (command.worktreeHandoffContinuation !== undefined ||
+        command.worktreeHandoffPreparation !== undefined) &&
+      (command.expectedWorktreePath !== null ||
+        !command.worktreePath?.trim() ||
+        command.worktreeHandoffContinuation === undefined ||
+        (command.worktreeHandoffContinuation === "scheduled") !==
+          (command.continuation !== undefined) ||
+        (command.worktreeHandoffPreparation !== undefined &&
+          command.worktreeHandoffContinuation !== "not-requested" &&
+          command.worktreeHandoffPreparation.submodulesDeferred !==
+            (command.worktreeHandoffContinuation === "skipped-submodules")))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "The handoff outcome must match the new worktree binding and continuation.",
+      });
+    }
+    if (
+      command.type === "thread.metadata.update" &&
       command.expectedWorktreePath !== undefined &&
       command.expectedWorktreePath !== thread.worktreePath
     ) {
@@ -5563,7 +5583,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             projectId: command.projectId,
             worktreePath: command.worktreePath,
-            ...(workspaceChanged ? { branch: null, branchPullRequest: null, updatedAt: now } : {}),
+            ...(workspaceChanged
+              ? {
+                  branch: null,
+                  branchPullRequest: null,
+                  worktreeHandoffContinuation: undefined,
+                  worktreeHandoffPreparation: undefined,
+                  updatedAt: now,
+                }
+              : {}),
           };
         case "thread.metadata.update": {
           const previousRecovery =
@@ -5604,6 +5632,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 : {}),
             ...(command.branch === undefined ? {} : { branch: command.branch }),
             ...(command.worktreePath === undefined ? {} : { worktreePath: command.worktreePath }),
+            ...(workspaceChanged
+              ? {
+                  worktreeHandoffContinuation: command.worktreeHandoffContinuation,
+                  worktreeHandoffPreparation: command.worktreeHandoffPreparation,
+                }
+              : {}),
             ...(command.linkedPullRequest === undefined
               ? {}
               : {
@@ -6451,7 +6485,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId: command.threadId,
       providerInstanceId: thread.providerInstanceId,
       occurredAt: now,
-      payload: { ...thread, projectId: command.projectId, worktreePath: null, updatedAt: now },
+      payload: {
+        ...thread,
+        projectId: command.projectId,
+        worktreePath: null,
+        worktreeHandoffContinuation: undefined,
+        worktreeHandoffPreparation: undefined,
+        updatedAt: now,
+      },
     });
   });
 

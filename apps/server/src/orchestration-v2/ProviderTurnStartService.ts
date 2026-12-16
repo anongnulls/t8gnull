@@ -1,5 +1,6 @@
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
+import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
@@ -52,9 +53,10 @@ import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   makeRestoreMissingWorktree,
+  requireWorktreeSubmodules,
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
-import type * as TaskFolders from "../workspace/TaskFolders.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -434,9 +436,40 @@ export const layer: Layer.Layer<
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
-    const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
+    const taskFolders = yield* TaskFolders.TaskFolders;
+    const restoreMissingWorktree = yield* makeRestoreMissingWorktree(
+      worktreeRestore.markSetupPending,
+    );
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+
+    // The setup decision at an MCP handoff is one-time and cannot be reconstructed
+    // from today's access level. Do not infer approval from a repaired registration.
+    const mayRepeatSetup = Effect.fn("ProviderTurnStartService.mayRepeatSetup")(function* (
+      threadId: ThreadId,
+      worktreePath: string,
+    ) {
+      const origins = yield* projectionStore.getWorktreeSetupOrigins(threadId);
+      const key = normalizeProjectPathForComparison(worktreePath);
+      if (
+        !origins.some(
+          (origin) =>
+            !origin.handoff && normalizeProjectPathForComparison(origin.worktreePath) === key,
+        )
+      )
+        return false;
+      // The generated directory name includes a hash of the Git common directory
+      // and branch. A historical match can only veto setup. The old parent may
+      // disappear, deny access or point elsewhere, so never consult it for permission.
+      const leaf = (target: string) => path.basename(target).normalize().toLowerCase();
+      const handedOff = new Set(
+        origins.filter((origin) => origin.handoff).map((origin) => leaf(origin.worktreePath)),
+      );
+      if (handedOff.size === 0) return true;
+      if (handedOff.has(leaf(worktreePath))) return false;
+      // A shared thread may itself be bound through an alias.
+      return !handedOff.has(leaf(yield* fileSystem.realPath(worktreePath)));
+    });
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -1044,7 +1077,14 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
+      const recreateResult = yield* Effect.result(
+        restoreMissingWorktree(projection.thread).pipe(
+          Effect.filterOrElse(
+            (recreated) => recreated !== undefined,
+            () => worktreeRestore.pendingSetup(projection.thread),
+          ),
+        ),
+      );
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
         const { worktreePath } = projection.thread;
@@ -1063,42 +1103,50 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      if (recreateResult.success !== undefined)
-        yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
-      const recreated =
-        recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread));
+      const recreated = recreateResult.success;
       if (recreated !== undefined) {
         const { project, worktreePath } = recreated;
         // Opening the setup terminal takes its own workspace lease.
         return {
           worktreeSetup: Effect.gen(function* () {
             const setupResult = yield* Effect.result(
-              worktreeRestore.runSetupOnce(
-                worktreePath,
-                Effect.gen(function* () {
-                  const setup = yield* setupScripts.runForThread({
-                    threadId: projection.thread.id,
-                    projectId: project.id,
-                    projectCwd: project.workspaceRoot,
+              requireWorktreeSubmodules(taskFolders, worktreePath, project.workspaceRoot).pipe(
+                Effect.andThen(mayRepeatSetup(projection.thread.id, worktreePath)),
+                Effect.flatMap((permitted) =>
+                  worktreeRestore.runSetupOnce(
                     worktreePath,
-                    project,
-                    observeCompletion: {},
-                  });
-                  if (setup.status === "started" && setup.completion) {
-                    if (setup.async) {
-                      yield* setup.completion.pipe(Effect.forkDetach);
-                    } else {
-                      const { exitCode } = yield* setup.completion;
-                      if (exitCode !== 0)
-                        return yield* new WorktreeSetupScriptFailedError({
-                          worktreePath,
-                          exitCode,
-                        });
-                    }
-                  }
-                  yield* worktreeRestore.setupDone(worktreePath);
-                }),
-                { recreated: recreateResult.success !== undefined },
+                    Effect.gen(function* () {
+                      if (!permitted) {
+                        yield* Effect.logInfo(
+                          "Restored without repeating setup. Review any required project setup manually.",
+                          { worktreePath },
+                        );
+                        return yield* worktreeRestore.setupDone(worktreePath);
+                      }
+                      const setup = yield* setupScripts.runForThread({
+                        threadId: projection.thread.id,
+                        projectId: project.id,
+                        projectCwd: project.workspaceRoot,
+                        worktreePath,
+                        project,
+                        observeCompletion: {},
+                      });
+                      if (setup.status === "started" && setup.completion) {
+                        if (setup.async) {
+                          yield* setup.completion.pipe(Effect.forkDetach);
+                        } else {
+                          const { exitCode } = yield* setup.completion;
+                          if (exitCode !== 0)
+                            return yield* new WorktreeSetupScriptFailedError({
+                              worktreePath,
+                              exitCode,
+                            });
+                        }
+                      }
+                      yield* worktreeRestore.setupDone(worktreePath);
+                    }),
+                  ),
+                ),
               ),
             );
             if (setupResult._tag === "Failure") {
@@ -1113,6 +1161,38 @@ export const layer: Layer.Layer<
             yield* startWithWorkspaceLease(input);
           }),
         };
+      }
+      // A handoff can leave a complete Git index but defer submodules without
+      // leaving a setup marker. Recheck on every turn, including detached Git
+      // checkouts. Branchless scratch folders have no Git dependencies.
+      const { worktreePath, branch, projectId } = projection.thread;
+      if (
+        worktreePath !== null &&
+        (branch !== null ||
+          (yield* fileSystem
+            .exists(path.join(worktreePath, ".git"))
+            .pipe(Effect.orElseSucceed(() => true))))
+      ) {
+        const ready = yield* Effect.result(
+          requireWorktreeSubmodules(taskFolders, worktreePath, { projectId, allowUnborn: true }),
+        );
+        if (ready._tag === "Failure") {
+          const missing = !(yield* fileSystem
+            .exists(worktreePath)
+            .pipe(Effect.orElseSucceed(() => true)));
+          yield* settleStartFailure({
+            signal: "worktree-setup-failure",
+            title: "Workspace is not ready",
+            error: ready.failure,
+            ...(missing
+              ? {
+                  code: WORKSPACE_MISSING_ERROR_CODE,
+                  message: missingWorkspaceMessage(worktreePath),
+                }
+              : { message: ready.failure.message }),
+          });
+          return;
+        }
       }
       const inheritedBackgroundResult = yield* Effect.result(
         projectionStore.getInheritedBackgroundTurnItems({

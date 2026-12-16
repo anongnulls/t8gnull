@@ -135,6 +135,7 @@ import {
   TerminalAttachInput,
   ThreadId,
   type TerminalMetadataStreamEvent,
+  type TerminalError,
   type PullRequestRef,
   WS_METHODS,
   WsRpcGroup,
@@ -250,11 +251,16 @@ import {
   decodeTerminalResizePayload,
   encodeTerminalBinaryFrame,
   encodeTerminalExitedFrame,
+  terminalLaunchErrorMessage,
 } from "@t3tools/shared/terminalBinaryFrame";
 
 const encodeTerminalBinaryControlJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 import * as TerminalManager from "./terminal/Manager.ts";
-import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
+import {
+  makePrepareTerminalLaunch,
+  WorktreeRecreateError,
+  WorktreeSetupHandoffError,
+} from "./workspace/restoreMissingWorktree.ts";
 import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
@@ -1360,6 +1366,32 @@ const enrichProjectShells = Effect.fn("ws.orchestrationV2.enrichProjectShells")(
 );
 
 const decodeBinaryTerminalAttachInput = Schema.decodeEffect(TerminalAttachInput);
+const isWorktreeRecreateError = Schema.is(WorktreeRecreateError);
+const isWorktreeSetupHandoffError = Schema.is(WorktreeSetupHandoffError);
+
+function binaryTerminalFailure(error: TerminalError, sentSnapshot: boolean) {
+  if (sentSnapshot)
+    return { type: "error", phase: "stream", message: "Terminal connection interrupted." };
+  let reason = "attach-failed";
+  if (error._tag === "TerminalCwdNotFoundError") {
+    reason = "missing-folder";
+  } else if (
+    error._tag === "TerminalCwdStatError" ||
+    error._tag === "TerminalCwdNotDirectoryError"
+  ) {
+    reason = "inaccessible-folder";
+    if (
+      error._tag === "TerminalCwdStatError" &&
+      isWorktreeRecreateError(error.cause) &&
+      error.cause.incomplete
+    ) {
+      reason = "incomplete-checkout";
+    } else if (error._tag === "TerminalCwdStatError" && isWorktreeSetupHandoffError(error.cause)) {
+      reason = error.cause.marker ? "setup-unverified" : "setup-unavailable";
+    }
+  }
+  return { type: "error", phase: "launch", reason, message: terminalLaunchErrorMessage(reason) };
+}
 
 export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subscribeThread")(
   function* (input: {
@@ -4784,7 +4816,12 @@ export const layer = Layer.unwrap(
             const pull = yield* Socket.readerBytes(socket);
             const encodeJsonControl = (payload: unknown): string =>
               encodeTerminalBinaryControlJson(payload);
+            let sentSnapshot = false;
             const sendBinaryStream = terminalManager.attachOutputStream(attachInput, viewerId).pipe(
+              Stream.provideService(
+                TerminalManager.TerminalCwdRecovery,
+                preparedAttach.value.recover,
+              ),
               Stream.runForEach((event) => {
                 if (event.type === "output") {
                   return writer
@@ -4800,6 +4837,7 @@ export const layer = Layer.unwrap(
                 }
                 if (event.type === "snapshot") {
                   const snap = event.snapshot;
+                  sentSnapshot = true;
                   return Effect.gen(function* () {
                     if (snap.history.length > 0) {
                       yield* writer
@@ -4843,7 +4881,16 @@ export const layer = Layer.unwrap(
                   )
                   .pipe(Effect.ignore);
               }),
-              Effect.ignore,
+              Effect.catch((error) =>
+                writer
+                  .write(
+                    encodeTerminalBinaryFrame({
+                      type: TERMINAL_FRAME_TYPE.control,
+                      payload: encodeJsonControl(binaryTerminalFailure(error, sentSnapshot)),
+                    }),
+                  )
+                  .pipe(Effect.ignore),
+              ),
             );
 
             const readClientFrames = Effect.forever(

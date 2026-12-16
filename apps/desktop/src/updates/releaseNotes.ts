@@ -54,18 +54,27 @@ function decodeHtmlEntities(input: string): string {
   );
 }
 
+function releaseNoteTag(tag: string): string {
+  if (/^<br\s*\/?>$/i.test(tag)) return "\n";
+  if (/^<li\b/i.test(tag)) return "\n- ";
+  const heading = /^<h([1-6])\b/i.exec(tag);
+  if (heading) return `\n${"#".repeat(Number(heading[1]))} `;
+  if (/^<\/(?:p|div|li|h[1-6]|ul|ol|blockquote)>$/i.test(tag)) return "\n";
+  if (/^<\/?(?:strong|b)\b/i.test(tag)) return "**";
+  return "";
+}
+
 function stripMarkup(input: string, keepBold = false): string {
-  const markdown = decodeHtmlEntities(
-    input
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<li\b[^>]*>/gi, "\n- ")
-      .replace(/<h([1-6])\b[^>]*>/gi, (_, level: string) => `\n${"#".repeat(Number(level))} `)
-      .replace(/<\/(?:p|div|li|h[1-6]|ul|ol|blockquote)>/gi, "\n")
-      .replace(/<\/?(?:strong|b)\b[^>]*>/gi, "**")
-      .replace(/<[^>]*>/g, "")
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1"),
-  );
-  return keepBold ? markdown : markdown.replace(/\*\*([^*]+)\*\*/g, "$1");
+  const text = input
+    .split(/(<[^<>]*>)/g)
+    .map((part, index) => (index % 2 === 0 ? part : releaseNoteTag(part)))
+    .join("")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+  const markdown = decodeHtmlEntities(text);
+  const plain = keepBold ? markdown : markdown.replace(/\*\*([^*]+)\*\*/g, "$1");
+  // Removing formatting or decoding entities can join fragments into a new tag.
+  // Use a typographic bracket for tag openers in plain text, leaving comparisons intact.
+  return plain.replace(/<(?=\**[a-z/!?])/gi, "‹");
 }
 
 function truncateReleaseNoteItem(item: string): string {

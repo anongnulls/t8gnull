@@ -35,6 +35,12 @@ it.each([
 ![](</tmp/C.png>)`,
   },
   {
+    name: "escapes angle brackets and encodes reserved characters and line breaks in a destination",
+    text: "",
+    saved: ["/images/<draft>%?#&\\\r\n.png"],
+    expected: "![](</images/\\<draft\\>%25%3F%23%26%5C%0D%0A.png>)",
+  },
+  {
     name: "Windows, UNC and reserved characters keep their path",
     text: "",
     saved: [

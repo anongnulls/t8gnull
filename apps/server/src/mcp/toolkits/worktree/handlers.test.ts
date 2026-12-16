@@ -15,6 +15,7 @@ import {
   ThreadId,
   type WorktreeMcpHandoffResult,
 } from "@t3tools/contracts";
+import type * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -29,6 +30,10 @@ import * as ProjectSetupScriptRunner from "../../../project/ProjectSetupScriptRu
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsStatusBroadcaster from "../../../vcs/VcsStatusBroadcaster.ts";
+import {
+  layerThreadWorktreeRestore,
+  ThreadWorktreeRestore,
+} from "../../../workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "../../../workspace/TaskFolders.ts";
 import {
   approveLayoutCommands,
@@ -44,6 +49,15 @@ import * as WorktreeHandlers from "./handlers.ts";
 import { WorktreeToolkit } from "./tools.ts";
 
 const threadId = ThreadId.make("thread:handoff");
+
+type LayoutState =
+  | "empty"
+  | "unpopulated"
+  | "initialized"
+  | "nested"
+  | "none"
+  | "top-level"
+  | "recursive";
 
 interface Modes {
   readonly runtimeMode: RuntimeMode;
@@ -64,6 +78,10 @@ type HandoffServices =
   | WorktreeMcpService.WorktreeMcpService
   | TaskFolders.TaskFolders
   | Layer.Success<ReturnType<typeof layerTaskFoldersWithGit>>
+  | Path.Path
+  | Digest.Digest
+  | ServerConfig.ServerConfig
+  | GitVcsDriver.GitVcsDriver
   | FileSystem.FileSystem;
 
 /**
@@ -80,10 +98,16 @@ const handoffFrom = <A, E>(
     >;
     readonly project: string;
     readonly writeLayout: Effect.Effect<void>;
+    readonly addSubmodules: (
+      target: "single" | "project" | "tracked",
+      layout?: LayoutState,
+    ) => Effect.Effect<void>;
     readonly layoutRan: Effect.Effect<boolean>;
     readonly setupScriptRuns: ReadonlyArray<string>;
   }) => Effect.Effect<A, E, HandoffServices>,
   managedPolicy?: ManagedPolicySummary,
+  continuationPrompt?: string,
+  taskSetup?: "approved" | "skipped" | "denied",
 ) => {
   const state: TaskFoldersTestState = {
     workspaceRoot: "/unset",
@@ -197,6 +221,11 @@ const handoffFrom = <A, E>(
     yield* run(project, "add", ".");
     yield* run(project, "commit", "-m", "initial");
     state.workspaceRoot = project;
+    if (taskSetup) {
+      const sibling = path.join(tmp, "sibling");
+      yield* run(tmp, "clone", "--local", "--quiet", project, sibling);
+      state.trackedFolders = [{ path: sibling, name: "sibling" }];
+    }
     const marker = path.join(tmp, "ran");
 
     const toolkit = yield* WorktreeToolkit.pipe(
@@ -205,7 +234,12 @@ const handoffFrom = <A, E>(
     return yield* test({
       project,
       handoff: toolkit
-        .handle("t3_worktree_handoff", { branch: "handed-off", startFromOrigin: false })
+        .handle("t3_worktree_handoff", {
+          branch: "handed-off",
+          startFromOrigin: false,
+          ...(taskSetup === "skipped" ? { runSetupScript: false } : {}),
+          ...(continuationPrompt ? { continuationPrompt } : {}),
+        })
         .pipe(
           Stream.unwrap,
           Stream.runCollect,
@@ -215,6 +249,75 @@ const handoffFrom = <A, E>(
           ),
           Effect.orDie,
         ),
+      addSubmodules: (target, layout) =>
+        Effect.gen(function* () {
+          const sibling = path.join(tmp, "sibling");
+          if (target !== "single") {
+            yield* run(tmp, "clone", "--local", "--quiet", project, sibling);
+            state.trackedFolders = [{ path: sibling, name: "sibling" }];
+          }
+          const cwd = target === "tracked" ? sibling : project;
+          const link = Effect.fnUntraced(function* (parent: string, child: string, commit: string) {
+            yield* fileSystem.writeFileString(
+              path.join(parent, ".gitmodules"),
+              `[submodule "${child}"]\n\tpath = ${child}\n\turl = ../${child}\n`,
+            );
+            yield* run(parent, "add", ".gitmodules");
+            yield* run(parent, "update-index", "--add", "--cacheinfo", "160000", commit, child);
+            yield* run(
+              parent,
+              "-c",
+              "user.email=handoff@example.test",
+              "-c",
+              "user.name=Handoff",
+              "commit",
+              "-m",
+              "add submodule",
+            );
+          });
+          let commit = (yield* run(cwd, "rev-parse", "HEAD")).stdout.trim();
+          if (layout !== undefined) {
+            const shared = path.join(tmp, "shared");
+            yield* run(tmp, "clone", "--local", "--quiet", project, shared);
+            if (layout === "top-level" || layout === "recursive" || layout === "nested") {
+              yield* link(shared, "nested", commit);
+              commit = (yield* run(shared, "rev-parse", "HEAD")).stdout.trim();
+            }
+            if (layout === "none" || layout === "top-level" || layout === "recursive") {
+              yield* fileSystem.writeFileString(
+                path.join(cwd, T3_PROJECT_FILE_NAME),
+                JSON.stringify({ worktreeSubmodules: layout }),
+              );
+              yield* run(cwd, "add", T3_PROJECT_FILE_NAME);
+            }
+          }
+          yield* link(cwd, "shared", commit);
+          if (layout !== undefined) {
+            const commands = [
+              'git worktree add -q -b "$T8GNULL_WORKTREE_BRANCH" "$T8GNULL_WORKTREE_PROJECT_PATH"',
+              'git -C ../sibling worktree add -q -b "$T8GNULL_WORKTREE_BRANCH" "$T8GNULL_WORKTREE_ROOT/sibling"',
+            ];
+            if (layout !== "empty" && layout !== "none") {
+              const root =
+                target === "tracked"
+                  ? "$T8GNULL_WORKTREE_ROOT/sibling"
+                  : "$T8GNULL_WORKTREE_PROJECT_PATH";
+              commands.push(
+                `git -C "${root}" submodule init`,
+                `git clone -q --local ${layout === "unpopulated" ? "--no-checkout " : ""}../shared "${root}/shared"`,
+              );
+              if (layout === "nested")
+                commands.push(
+                  `git -C "${root}/shared" submodule init`,
+                  `git clone -q --local ../sibling "${root}/shared/nested"`,
+                );
+            }
+            yield* fileSystem.writeFileString(
+              path.join(project, T3_PROJECT_FILE_NAME),
+              JSON.stringify({ worktreeLayout: { create: commands.join(" && ") } }),
+            );
+          }
+        }).pipe(Effect.orDie),
       writeLayout: fileSystem
         .writeFileString(
           path.join(project, T3_PROJECT_FILE_NAME),
@@ -281,6 +384,111 @@ it.live("t3_worktree_handoff from a Full access thread runs an approved layout c
 );
 
 const fullAccess: Modes = { runtimeMode: "full-access", interactionMode: "default" };
+it.live.each(["approved", "skipped", "denied"] as const)(
+  "repairs an interrupted task checkout without repeating or granting %s setup",
+  (decision) =>
+    handoffFrom(
+      decision === "denied" ? belowFullAccess[0]! : fullAccess,
+      ({ project, handoff, setupScriptRuns }) =>
+        Effect.gen(function* () {
+          const result = yield* handoff;
+          const { worktreePath, branch } = result;
+          assert.deepEqual(setupScriptRuns, decision === "approved" ? [worktreePath] : []);
+          const folders = yield* TaskFolders.TaskFolders;
+          const folder = yield* folders.find(worktreePath);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const git = (cwd: string, ...args: string[]) =>
+            driver.execute({ cwd, operation: "handoff-test", args });
+          const thread = { id: threadId, projectId, worktreePath, branch };
+          const restoreLayer = layerThreadWorktreeRestore.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: () =>
+                    Effect.succeedSome({ id: projectId, workspaceRoot: project } as Project),
+                }),
+                Layer.mock(GitWorkflowService.GitWorkflowService)({
+                  createWorktree: driver.createWorktree,
+                }),
+                ServerSettings.layerTest(),
+              ),
+            ),
+          );
+          const rebuild = () => ThreadWorktreeRestore.pipe(Effect.provide(restoreLayer));
+          for (const checkout of [
+            { repositoryPath: project, worktreePath },
+            folder!.repositories[0]!,
+          ]) {
+            yield* git(checkout.repositoryPath, "worktree", "remove", checkout.worktreePath);
+            yield* git(
+              checkout.repositoryPath,
+              "worktree",
+              "add",
+              "--no-checkout",
+              checkout.worktreePath,
+              branch,
+            );
+            const first = yield* rebuild();
+            yield* first.restore(thread);
+            assert.isTrue(
+              yield* folders.checkSubmodules(checkout.worktreePath, checkout.repositoryPath),
+            );
+            const restarted = yield* rebuild();
+            yield* restarted.restore(thread);
+            assert.isUndefined(yield* restarted.pendingSetup(thread));
+            yield* restarted.runSetupOnce(worktreePath, Effect.die("unexpected setup"));
+          }
+        }),
+      undefined,
+      undefined,
+      decision,
+    ),
+);
+
+it.live.each(["single", "project", "tracked"] as const)(
+  "reports deferred submodules in the %s checkout and skips setup",
+  (target) =>
+    handoffFrom(fullAccess, ({ addSubmodules, handoff, setupScriptRuns }) =>
+      Effect.gen(function* () {
+        yield* addSubmodules(target);
+        const result = yield* handoff;
+        assert.deepEqual(setupScriptRuns, []);
+        assert.isTrue(result.submodulesDeferred);
+        assert.deepEqual(result.setupScript, { status: "skipped" });
+        assert.include(result.note, "submodules");
+      }),
+    ),
+);
+
+it.live.each([
+  { target: "project", layout: "empty", deferred: true },
+  { target: "tracked", layout: "empty", deferred: true },
+  { target: "project", layout: "initialized", deferred: false },
+  { target: "project", layout: "nested", deferred: false },
+  { target: "project", layout: "unpopulated", deferred: true },
+  { target: "tracked", layout: "none", deferred: false },
+  { target: "project", layout: "top-level", deferred: false },
+  { target: "tracked", layout: "recursive", deferred: true },
+] as const)(
+  "checks adopted $target submodules after an approved $layout layout",
+  ({ target, layout, deferred }) =>
+    handoffFrom(
+      fullAccess,
+      ({ project, addSubmodules, handoff, setupScriptRuns }) =>
+        Effect.gen(function* () {
+          yield* addSubmodules(target, layout);
+          yield* approveLayoutCommands(project);
+          const result = yield* handoff;
+          assert.isString(result.worktreePath, JSON.stringify(result));
+          assert.equal(result.submodulesDeferred, deferred);
+          assert.equal(result.continuation.status, deferred ? "skipped" : "scheduled");
+          assert.deepEqual(setupScriptRuns, deferred ? [] : [result.worktreePath]);
+        }),
+      undefined,
+      "Continue after checkout.",
+    ),
+);
+
 const limitedToAuto: ManagedPolicySummary = {
   organization: "Example Corp",
   lockedSettings: [],

@@ -33,6 +33,7 @@ import {
 import { trimAsciiWhitespace } from "@t3tools/contracts";
 import * as GitManager from "./GitManager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { PreparingThread } from "../vcs/threadCheckout.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 
@@ -471,6 +472,7 @@ export const make = Effect.gen(function* () {
                 )
               : gitManager.preparePullRequestThread(input),
           ),
+          Effect.provideService(PreparingThread, true),
         );
       },
     ),
@@ -484,6 +486,7 @@ export const make = Effect.gen(function* () {
     createWorktree: Effect.fn("GitWorkflowService.createWorktree")(function (input, options) {
       return ensureGitCommand("GitWorkflowService.createWorktree", input.cwd).pipe(
         Effect.andThen(gitManager.createWorktree(input, options)),
+        Effect.provideService(PreparingThread, true),
       );
     }),
     updateWorktreeSubmodules: Effect.fn("GitWorkflowService.updateWorktreeSubmodules")(
@@ -545,6 +548,7 @@ export const make = Effect.gen(function* () {
       function (input) {
         return ensureGitCommand("GitWorkflowService.fetchWorktreeBaseCommit", input.cwd).pipe(
           Effect.andThen(git.fetchWorktreeBaseCommit(input)),
+          Effect.provideService(PreparingThread, true),
         );
       },
     ),

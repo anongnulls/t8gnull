@@ -3,8 +3,30 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   T3_MCP_TOOL_NAMES,
   resolveT3McpSummaryAction,
+  resolveT3McpToolId,
   resolveT3McpToolPresentation,
 } from "./t3McpToolPresentation.ts";
+
+describe("resolveT3McpToolId", () => {
+  it.each(["\n", "\r", "\u2028", "\u2029"])(
+    "rejects %j in a label even when the last line ends with a known tool",
+    (separator) => {
+      expect(resolveT3McpToolId(`0-local-thread${separator}other_t3_queue`)).toBeNull();
+      expect(resolveT3McpToolId(`t3-code ·${separator}t3_queue`)).toBeNull();
+    },
+  );
+
+  it.each(["t3-code. t3_queue", "t3code:\tt3_queue", "t3_code/ t3_queue"])(
+    "rejects whitespace after the namespace separator in %j",
+    (label) => expect(resolveT3McpToolId(label)).toBeNull(),
+  );
+
+  it("requires a tool after the MCP server alias and returns its unqualified name", () => {
+    expect(resolveT3McpToolId("mcp__t3-code__")).toBeNull();
+    expect(resolveT3McpToolId("mcp__t3-code__t3_queue")).toBe("t3_queue");
+    expect(resolveT3McpToolId("t3-code · t3_queue")).toBe("t3_queue");
+  });
+});
 
 describe("resolveT3McpToolPresentation", () => {
   it("recognizes every T3 tool across provider prefixes and completion suffixes", () => {

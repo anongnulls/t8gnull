@@ -3,6 +3,20 @@ import { describe, expect, it } from "vite-plus/test";
 import { parseGrepOutput } from "./grepOutput.ts";
 
 describe("parseGrepOutput", () => {
+  it("splits inline matches at the first numeric separator after a path character", () => {
+    expect(parseGrepOutput("a:12:time:3:45\n:7:8:rest\nfile:4:", ".")).toEqual([
+      { fileName: "a", line: 12, preview: "time:3:45" },
+      { fileName: ":7", line: 8, preview: "rest" },
+      { fileName: "file", line: 4, preview: "" },
+    ]);
+    expect(parseGrepOutput("src:4:first\n2:3:second", ".")).toBeUndefined();
+  });
+
+  it.each([" file:1:word", ":1:word", "file:1:a\rb", "file:1:a\u2028b", "file:1:a\u2029b"])(
+    "leaves malformed inline output raw: %j",
+    (line) => expect(parseGrepOutput(line, ".")).toBeUndefined(),
+  );
+
   it("reads OpenCode's grep output", () => {
     const output = [
       "Found 3 matches",

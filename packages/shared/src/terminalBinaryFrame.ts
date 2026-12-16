@@ -25,6 +25,25 @@ export interface TerminalBinaryFrame {
   readonly payload: Uint8Array;
 }
 
+// Only fixed descriptions may reach the terminal renderer. A server diagnostic
+// or a path can contain terminal control sequences.
+export function terminalLaunchErrorMessage(reason: unknown): string {
+  switch (reason) {
+    case "incomplete-checkout":
+      return "Checkout incomplete. Preserve partial files and verify the branch before finishing checkout.";
+    case "setup-unavailable":
+      return "Setup unavailable. Check access to the project and server state, then retry.";
+    case "setup-unverified":
+      return "Verify the worktree setup manually. Review the server setup error before retrying.";
+    case "missing-folder":
+      return "Terminal folder missing. Restore the folder before retrying.";
+    case "inaccessible-folder":
+      return "Cannot access the terminal folder. Check the path and permissions before retrying.";
+    default:
+      return "Could not open the terminal. Check the workspace and try again.";
+  }
+}
+
 const utf8Encoder = new TextEncoder();
 
 export function encodeTerminalBinaryFrame(input: {

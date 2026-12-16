@@ -1,5 +1,6 @@
 import { parseMarkdownFileLink } from "./markdownLinks.ts";
 import { trimMessageText } from "./model.ts";
+import { trimEndChars } from "./String.ts";
 
 export type ComposerTriggerKind = "path" | "pull-request" | "slash-command" | "skill";
 export type ComposerSlashCommand = "model" | "plan" | "default";
@@ -91,7 +92,7 @@ export function isPathWord(
  * one (`$10k.`, `($5)`).
  */
 export function isCurrencyAmountQuery(query: string): boolean {
-  return /^\.?[0-9][0-9,._]*(?:[kKmMbBtT]|[eE][0-9]+)?[.,;:!?)]*$/.test(query);
+  return /^\.?[0-9][0-9,._]*(?:[kKmMbBtT]|[eE][0-9]+)?$/.test(trimEndChars(query, ".,;:!?)"));
 }
 
 export function detectComposerPullRequestTrigger(token: string, cursor: number) {
