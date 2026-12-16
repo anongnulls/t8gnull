@@ -424,6 +424,11 @@ effectIt.effect.each([
   "setup handoff",
   "failed identity",
   "failed resume handoff",
+  "retry partial",
+  "retry task partial",
+  "interrupted retry",
+  "interrupted task retry",
+  "active setup",
   "failed rename",
   "no server marker",
   "replacement after write failure",
@@ -441,7 +446,10 @@ effectIt.effect.each([
       worktreePath,
       branch: "feature",
     };
-    const task = scenario === "verified recovery";
+    const task =
+      scenario === "verified recovery" ||
+      scenario === "retry task partial" ||
+      scenario === "interrupted task retry";
     const child = task ? path.join(worktreePath, "child") : worktreePath;
     const admin = path.join(base, ".git", "worktrees", "feature");
     const repo = (name: string) => ({
@@ -453,6 +461,8 @@ effectIt.effect.each([
     let failLookup = false;
     let failIdentity = false;
     let failServer = false;
+    let failRetry = false;
+    let failRetirement = false;
     const failure = (method: string) =>
       Effect.fail(
         PlatformError.systemError({ _tag: "PermissionDenied", module: "FileSystem", method }),
@@ -466,8 +476,12 @@ effectIt.effect.each([
               failServer && target === path.join(base, "pending-worktree-setup")
                 ? failure("makeDirectory")
                 : fs.makeDirectory(target, options),
+            remove: (target, options) =>
+              failRetirement && path.basename(target).startsWith("registration-")
+                ? failure("remove")
+                : fs.remove(target, options),
             rename: (from, to) =>
-              scenario === "failed rename" &&
+              (failRetry || scenario === "failed rename") &&
               from.startsWith(path.join(base, "pending-worktree-setup"))
                 ? failure("rename")
                 : fs.rename(from, to),
@@ -635,6 +649,82 @@ effectIt.effect.each([
     const branch = (value: string) =>
       fs.writeFileString(path.join(admin, "HEAD"), `ref: refs/heads/${value}\n`);
     yield* branch(scenario === "wrong branch" ? "other" : "feature");
+    if (
+      scenario === "retry partial" ||
+      scenario === "retry task partial" ||
+      scenario === "interrupted retry" ||
+      scenario === "interrupted task retry" ||
+      scenario === "active setup"
+    ) {
+      const firstError = yield* first.restore(thread).pipe(Effect.flip);
+      expect(firstError._tag).toBe("WorktreeRecreateError");
+      const folder = path.join(base, "pending-worktree-setup");
+      const files = yield* fs.readDirectory(folder);
+      expect(files).toHaveLength(1);
+      const automatic = path.join(folder, files[0]!);
+      const digest = yield* Digest.Digest;
+      const barrier = path.join(
+        folder,
+        Hex.encode(yield* digest.digest(Digest.sha256, new TextEncoder().encode(worktreePath))),
+      );
+      const index = path.join(admin, "index");
+      let setups = 0;
+      if (scenario === "retry partial" || scenario === "retry task partial") {
+        failRetry = true;
+        const secondError = yield* first.restore(thread).pipe(Effect.flip);
+        failRetry = false;
+        expect(secondError._tag).toBe("WorktreeRecreateError");
+        expect(yield* fs.readDirectory(folder)).toEqual(files);
+        yield* fs.writeFileString(index, "");
+        for (const service of [yield* rebuild(), yield* rebuild()]) {
+          yield* service.runSetupOnce(
+            worktreePath,
+            Effect.gen(function* () {
+              setups++;
+              yield* service.setupDone(worktreePath);
+            }),
+          );
+        }
+        expect(setups).toBe(1);
+        return;
+      }
+      yield* fs.writeFileString(index, "");
+      if (scenario === "active setup") {
+        yield* first.runSetupOnce(
+          worktreePath,
+          Effect.gen(function* () {
+            yield* fs.writeFileString(barrier, "");
+            const error = yield* first.markSetupPending(worktreePath).pipe(Effect.flip);
+            expect(error.marker).toBeUndefined();
+            expect(error.message).not.toContain("manually");
+            expect(yield* fs.exists(automatic)).toBe(true);
+            yield* first.setupDone(worktreePath);
+          }),
+        );
+        return;
+      }
+      // A prior interrupted handoff already handed the operator a manual marker.
+      yield* fs.writeFileString(barrier, task ? "" : yield* fs.readFileString(automatic));
+      const restarted = yield* rebuild();
+      failRetirement = true;
+      const retry = yield* restarted.pendingSetup(thread).pipe(Effect.flip);
+      expect(retry.marker).toBeUndefined();
+      expect(retry.message).not.toContain("manually");
+      failRetirement = false;
+      const error = yield* restarted.pendingSetup(thread).pipe(Effect.flip);
+      expect(error.marker).toBe(barrier);
+      expect(yield* fs.exists(automatic)).toBe(false);
+      yield* fs.remove(error.marker!);
+      const after = yield* rebuild();
+      yield* after.restore(thread);
+      expect(yield* after.pendingSetup(thread)).toBeUndefined();
+      yield* after.runSetupOnce(
+        worktreePath,
+        Effect.sync(() => setups++),
+      );
+      expect(setups).toBe(0);
+      return;
+    }
     if (scenario === "failed resume handoff") {
       failServer = true;
       yield* first.restore(thread).pipe(Effect.flip);

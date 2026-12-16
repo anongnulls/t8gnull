@@ -657,40 +657,64 @@ export const layerThreadWorktreeRestore = Layer.effect(
       isWorktreeSetupHandoffError(cause)
         ? cause
         : new WorktreeSetupHandoffError({ worktreePath, cause });
-    const requireBound = Effect.fnUntraced(function* (worktreePath: string) {
-      const marker = yield* unboundMarker(worktreePath);
-      if (yield* fileSystem.exists(marker)) {
-        // Once the operator is asked to complete setup, deleting this one
-        // marker must be sufficient. Also reconcile crashes between writes.
-        const pending = yield* pendingSubmodulesMark(fileSystem, path, worktreePath);
-        if (pending !== null && (yield* fileSystem.exists(pending)))
-          yield* retirePendingSubmodules(fileSystem, path, worktreePath, pending);
-        return yield* new WorktreeSetupHandoffError({ worktreePath, marker });
-      }
-      return marker;
-    });
     const registration = Effect.fnUntraced(function* (root: string) {
       const entry = yield* checkoutIdentity(fileSystem, path, root);
       return { ...entry, root, id: yield* hash(entry.key) };
     });
     const markerFor = (id: string) => path.join(pendingSetupDir, "registration-" + id);
+    const manualHandoff = Effect.fnUntraced(function* (worktreePath: string, marker: string) {
+      // A prior server may have shown this manual instruction already. Do not
+      // revive an older automatic setup when the operator clears the marker.
+      if (setupRunning.has(path.resolve(worktreePath)))
+        return yield* new WorktreeSetupHandoffError({ worktreePath });
+      const primary = yield* registration(worktreePath);
+      const automatic = markerFor(primary.id);
+      if (automatic !== marker && (yield* fileSystem.exists(automatic)))
+        yield* fileSystem.remove(automatic);
+      const pending = yield* pendingSubmodulesMark(fileSystem, path, worktreePath);
+      if (pending !== null && (yield* fileSystem.exists(pending)))
+        yield* retirePendingSubmodules(fileSystem, path, worktreePath, pending);
+      // If retirement fails, report a retryable error instead of prompting
+      // manual action while a competing setup could still run.
+      return yield* new WorktreeSetupHandoffError({ worktreePath, marker });
+    });
+    const requireBound = Effect.fnUntraced(function* (worktreePath: string) {
+      const marker = yield* unboundMarker(worktreePath);
+      if (yield* fileSystem.exists(marker)) return yield* manualHandoff(worktreePath, marker);
+      return marker;
+    });
     const markSetupPending = Effect.fn("ThreadWorktreeRestore.markSetupPending")(
       function* (worktreePath: string, verified?: SetupRegistration) {
         yield* fileSystem.makeDirectory(pendingSetupDir, { recursive: true });
         const barrier = yield* requireBound(worktreePath);
-        // A failure or restart before the registration can be identified must
-        // leave an explicit, non-authorizing instruction for the next turn.
-        yield* fileSystem.writeFileString(barrier, "", { flag: "wx" });
+        // A new checkout already exists. Guard against losing setup if identity
+        // capture fails. Resumption is still reversible here and can retry before
+        // checkout, so reuse a verified record before creating another barrier.
+        const begin = fileSystem.writeFileString(barrier, "", { flag: "wx" });
+        if (!verified) yield* begin;
         const roots = new Set([worktreePath, ...(verified?.roots ?? [])]);
         const entries = yield* Effect.forEach([...roots], registration);
         if (
           verified &&
           !entries.some(({ root, key }) => root === verified.checkout && key === verified.key)
         )
-          return yield* new WorktreeSetupHandoffError({ worktreePath, marker: barrier });
+          return yield* new WorktreeSetupHandoffError({ worktreePath });
         const primary = entries[0]!;
         const marker = markerFor(primary.id);
-        yield* fileSystem.writeFileString(barrier, entries.map(({ id }) => id).join("\n"));
+        const ids = entries.map(({ id }) => id);
+        if (yield* fileSystem.exists(marker)) {
+          const saved = (yield* fileSystem.readFileString(marker)).split("\n");
+          if (
+            saved[0] === primary.id &&
+            saved.length === ids.length &&
+            ids.every((id) => saved.includes(id))
+          ) {
+            if (!verified) yield* fileSystem.remove(barrier);
+            return;
+          }
+        }
+        if (verified) yield* begin;
+        yield* fileSystem.writeFileString(barrier, ids.join("\n"));
         yield* fileSystem.rename(barrier, marker);
       },
       (effect, worktreePath) =>
@@ -723,7 +747,7 @@ export const layerThreadWorktreeRestore = Layer.effect(
         if (!(yield* fileSystem.exists(marker))) return undefined;
         const expected = (yield* fileSystem.readFileString(marker)).split("\n");
         if (expected[0] !== primary.id || expected.some((id) => !/^[0-9a-f]{64}$/.test(id)))
-          return yield* new WorktreeSetupHandoffError({ worktreePath, marker });
+          return yield* manualHandoff(worktreePath, marker);
         // Adding a repository under the lease must not drop setup owed by the
         // original registrations. Removed or replaced checkouts cannot inherit it.
         const task = yield* taskFolders.find(worktreePath);
