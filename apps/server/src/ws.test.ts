@@ -1796,7 +1796,7 @@ it.live.each([
             new WebSocket(
               `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}${framed ? `&${SOCKET_FRAME_PARTS_QUERY_PARAM}=1` : ""}`,
               {
-                origin: "t3code://app",
+                origin: "t8gnull://app",
               },
             ),
         ),
@@ -3289,6 +3289,27 @@ it.effect(
         const exits = yield* Queue.unbounded<string>();
         const services = Layer.mergeAll(
           layerUnusedConfigRpcServices,
+          Layer.mock(ProjectStore.ProjectStoreV2)({
+            get: (id) =>
+              Effect.succeedSome({
+                projectId: id,
+                title: "Layout",
+                hasCustomTitle: false,
+                workspaceRoot: "/repo",
+                defaultModelSelection: null,
+                defaultThreadEnvMode: null,
+                autoPull: false,
+                faviconPath: null,
+                projectIcon: null,
+                scripts: [],
+                trackedFolders: [],
+                pinnedAt: null,
+                archivedAt: null,
+                createdAt: "2026-01-05T00:00:00.000Z",
+                updatedAt: "2026-01-05T00:00:00.000Z",
+                deletedAt: null,
+              }),
+          }),
           Layer.mock(TaskFolders.TaskFolders)({
             layoutCommands: () => Effect.succeed({ commands: [{ ...approval, approved: true }] }),
           }),
@@ -3349,7 +3370,7 @@ it.effect(
       );
       assert.deepEqual(yield* requested([AuthTerminalOperateScope]), {
         exit: "Success",
-        recorded: [{ projectId, ...approval }],
+        recorded: [{ projectId, ...approval, projectRoot: "/repo" }],
       });
     }).pipe(
       Effect.provide(
