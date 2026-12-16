@@ -806,21 +806,18 @@ it.layer(
         assert.equal(ptyAdapter.spawnInputs.length, 1);
         yield* fs.writeFileString(path.join(admin, "index"), "");
         const thread = { projectId, worktreePath };
-        expect(yield* restore.pendingSetup(thread)).toMatchObject({ worktreePath });
+        // Completing a child's checkout through terminal recovery must never
+        // approve project setup, either here or for its replacement.
+        expect(yield* restore.pendingSetup(thread)).toBeUndefined();
         yield* fs.rename(child, child + ".saved");
         yield* fs.makeDirectory(cwd, { recursive: true });
         yield* fs.writeFileString(path.join(child, ".git"), `gitdir: ${admin}\n`);
-        const refused = yield* restore.pendingSetup(thread).pipe(Effect.flip);
-        assert.equal(refused._tag, "WorktreeSetupHandoffError");
-        assert.isString(refused.marker);
+        expect(yield* restore.pendingSetup(thread)).toBeUndefined();
         let setups = 0;
-        const blocked = yield* restore
-          .runSetupOnce(
-            worktreePath,
-            Effect.sync(() => setups++),
-          )
-          .pipe(Effect.flip);
-        assert.equal(blocked._tag, "WorktreeSetupHandoffError");
+        yield* restore.runSetupOnce(
+          worktreePath,
+          Effect.sync(() => setups++),
+        );
         assert.equal(setups, 0);
       }),
   );
