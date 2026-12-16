@@ -904,6 +904,76 @@ it.live.each([
   ),
 );
 
+it.live.each(["top-level", "recursive", "none"] as const)(
+  "checks the selected gitlink revision at the requested depth with %s",
+  (mode) =>
+    withHost(false, { worktreeSubmodules: mode })(() =>
+      Effect.gen(function* () {
+        const { fileSystem, path, run, repository } = yield* fixture;
+        const project = yield* repository("shop");
+        const child = yield* repository("shop/child");
+        const grandchild = yield* repository("shop/child/lib");
+        const link = (parent: string, name: string, revision: string) =>
+          Effect.gen(function* () {
+            yield* fileSystem.writeFileString(
+              path.join(parent, ".gitmodules"),
+              '[submodule "dep"]\n  path = ' + name + "\n  url = ../dep\n",
+            );
+            yield* run(parent, "add", ".gitmodules");
+            yield* run(parent, "update-index", "--add", "--cacheinfo", "160000", revision, name);
+            yield* run(parent, "commit", "-m", "select dependency");
+            return yield* run(parent, "rev-parse", "HEAD");
+          });
+        const libTip = yield* run(grandchild, "rev-parse", "HEAD");
+        const childTip = yield* link(child, "lib", libTip);
+        yield* link(project, "child", childTip);
+        // Exercise both embedded .git directories and standard submodule gitfiles.
+        if (mode === "recursive") yield* run(project, "submodule", "absorbgitdirs");
+        const folders = yield* TaskFolders.TaskFolders;
+        const ready = () => folders.checkSubmodules(project);
+        assert.isTrue(yield* ready());
+        yield* run(child, "commit", "--allow-empty", "-m", "different child revision");
+        assert.equal(yield* ready(), mode === "none");
+        assert.notEqual(yield* run(child, "rev-parse", "HEAD"), childTip);
+        yield* run(child, "checkout", "--detach", childTip);
+        yield* run(grandchild, "commit", "--allow-empty", "-m", "different nested revision");
+        assert.equal(yield* ready(), mode !== "recursive");
+        assert.notEqual(yield* run(grandchild, "rev-parse", "HEAD"), libTip);
+        yield* run(grandchild, "checkout", "--detach", libTip);
+        assert.isTrue(yield* ready());
+      }),
+    ),
+);
+
+it.live.each(["symlink", "commondir"] as const)(
+  "excludes a separate Git directory from the unborn exception: %s",
+  (layout) =>
+    withState(() =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, run, repository } = yield* fixture;
+        const project = yield* repository("shop");
+        const linked = path.join(tmp, "pending");
+        yield* run(project, "worktree", "add", "--no-checkout", "-b", "feature", linked);
+        yield* run(linked, "symbolic-ref", "HEAD", "refs/heads/unborn");
+        const admin = yield* run(linked, "rev-parse", "--absolute-git-dir");
+        const gitDir = path.join(linked, ".git");
+        yield* fileSystem.remove(gitDir);
+        if (layout === "symlink") yield* fileSystem.symlink(admin, gitDir);
+        else {
+          yield* fileSystem.makeDirectory(gitDir);
+          yield* fileSystem.writeFileString(
+            path.join(gitDir, "commondir"),
+            path.join(project, ".git") + "\n",
+          );
+          yield* fileSystem.writeFileString(path.join(gitDir, "HEAD"), "ref: refs/heads/unborn\n");
+        }
+        assert.equal(yield* run(linked, "symbolic-ref", "HEAD"), "refs/heads/unborn");
+        const folders = yield* TaskFolders.TaskFolders;
+        assert.isFalse(yield* folders.checkSubmodules(linked, { projectId, allowUnborn: true }));
+      }),
+    ),
+);
+
 it.live(
   "distinguishes an unborn standalone branch from incomplete linked or damaged checkouts",
   () =>
@@ -912,7 +982,8 @@ it.live(
         const { fileSystem, path, tmp, run, repository } = yield* fixture;
         const project = yield* repository("shop");
         const folders = yield* TaskFolders.TaskFolders;
-        const ready = (target: string) => folders.checkSubmodules(target, { projectId });
+        const ready = (target: string) =>
+          folders.checkSubmodules(target, { projectId, allowUnborn: true });
         const linked = path.join(tmp, "pending");
         yield* run(project, "worktree", "add", "--no-checkout", "-b", "feature", linked);
         assert.isFalse(yield* ready(linked));

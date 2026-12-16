@@ -240,6 +240,26 @@ describe("mergePathValues", () => {
 });
 
 effectIt.layer(NodeServices.layer)("resolveCommandPath", (it) => {
+  it.effect("resolves Windows PATH entries with paired or unmatched quotes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "quoted path " });
+      const executable = path.join(directory, "tool.EXE");
+      yield* fs.writeFileString(executable, "");
+      for (const entry of [`"${directory}"`, `${directory}"`, `"${directory}`]) {
+        const resolved = yield* resolveCommandPath("tool", {
+          env: { PATH: entry, PATHEXT: ".EXE" },
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(CommandResolutionCache, new Map()),
+          Effect.provideServiceEffect(PathDirectoryListings, makePathDirectoryListings),
+        );
+        expect(resolved, entry).toBe(executable);
+      }
+    }),
+  );
+
   it.effect("returns the listed casing of a Windows executable found by case folding", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

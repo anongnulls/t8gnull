@@ -8,6 +8,7 @@ import "~/index.css";
 import { act, render } from "../../../test/render";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { readPendingWorkspaceDefault } from "~/lib/draftWorkspaceDefaults";
+import { gitEnvironment } from "~/state/git";
 import { ToastProvider } from "../ui/toast";
 import { usePullRequestActionRunner, usePullRequestHandoffs } from "./usePullRequestActions";
 
@@ -29,13 +30,18 @@ vi.mock(import("~/state/pullRequests"), async (original) => {
   };
 });
 vi.mock(import("~/state/use-atom-command"), () => ({
-  useAtomCommand: (() => state.runAction) as never,
+  useAtomCommand: ((command: unknown) =>
+    command === gitEnvironment.preparePullRequestThread
+      ? state.prepareThread
+      : state.runAction) as never,
 }));
 vi.mock(import("~/hooks/useHandleNewThread"), () => ({
   useNewThreadHandler: (() => state.newThread) as never,
 }));
-vi.mock(import("~/state/sourceControlActions"), () => ({
-  usePreparePullRequestThreadAction: (() => ({ run: state.prepareThread })) as never,
+vi.mock(import("~/state/session"), async (original) => ({
+  ...(await original()),
+  readEnvironmentScope: () => true,
+  useEnvironmentScope: () => true,
 }));
 
 function deferred<T>() {
@@ -308,4 +314,70 @@ it("moves the draft the user typed into during a checkout onto the checkout", as
     worktreePath: "/repo-worktrees/pr-1",
   });
   expect(readPendingWorkspaceDefault(opened)).toBeNull();
+});
+
+it("holds the review task and waiting send until required submodules are ready", async () => {
+  setup();
+  const draftId = DraftId.make("draft-deferred");
+  const threadId = ThreadId.make("thread-deferred");
+  state.newThread.mockImplementation(async (projectRef) => {
+    const store = useComposerDraftStore.getState();
+    store.setLogicalProjectDraftThreadId(scopedProjectKey(projectRef), projectRef, draftId, {
+      threadId,
+      branch: null,
+      worktreePath: null,
+    });
+    store.setPrompt(draftId, "Keep this draft");
+    return { draftId, threadId };
+  });
+  const result = {
+    _tag: "Success",
+    value: {
+      branch: "pr-1",
+      worktreePath: "/repo-worktrees/pr-1",
+      isOnPullRequestHead: true,
+      submodulesDeferred: true,
+      pullRequest: { url: "https://github.com/owner/repo/pull/1" },
+    },
+  };
+  const prepared = deferred<typeof result>();
+  state.prepareThread.mockReturnValueOnce(prepared.promise);
+  await using screen = await render(
+    <ToastProvider>
+      <FixChecksButton />
+    </ToastProvider>,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Fix" }));
+  await expect.poll(() => state.prepareThread.mock.calls.length).toBe(1);
+  const waitingSend = readPendingWorkspaceDefault(draftId);
+  await act(async () => {
+    prepared.resolve(result);
+    await prepared.promise;
+  });
+  expect(await waitingSend).toBe(false);
+  await expect
+    .element(screen.getByText(/review and initialize.*submodules.*repo-worktrees.*retry/i))
+    .toBeVisible();
+  expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt).toBe(
+    "Keep this draft",
+  );
+  expect(useComposerDraftStore.getState().getDraftSession(draftId)).toMatchObject({
+    branch: null,
+    worktreePath: null,
+  });
+  const ready = screen.getByRole("dialog", { name: "Checkout ready" });
+  expect(ready.query()).toBeNull();
+
+  state.prepareThread.mockResolvedValueOnce({
+    ...result,
+    value: { ...result.value, submodulesDeferred: false },
+  });
+  await userEvent.click(screen.getByRole("button", { name: "Fix" }));
+  await expect.element(ready).toBeVisible();
+  expect(useComposerDraftStore.getState().getDraftSession(draftId)?.worktreePath).toBe(
+    result.value.worktreePath,
+  );
+  expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt).toContain(
+    "Fix the checks",
+  );
 });

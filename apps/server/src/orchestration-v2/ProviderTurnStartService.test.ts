@@ -2911,14 +2911,22 @@ effectIt.live(
       yield* git(workspaceRoot, "commit", "-m", "add dependency");
       yield* git(workspaceRoot, "worktree", "add", "-b", "feature/restore", worktreePath);
       const child = path.join(worktreePath, "lib");
-      for (const phase of ["later message", "retry", "detached", "opt out", "ready"] as const) {
+      for (const phase of [
+        "later message",
+        "retry",
+        "detached",
+        "opt out",
+        "wrong revision",
+        "ready",
+      ] as const) {
         if (phase === "detached") yield* git(worktreePath, "checkout", "--detach");
         if (phase === "opt out") yield* git(worktreePath, "checkout", "feature/restore");
-        if (phase === "ready") {
+        if (phase === "wrong revision") {
           yield* git(child, "init", "-b", "main");
-          yield* git(child, "fetch", workspaceRoot, tip);
-          yield* git(child, "checkout", "--detach", tip);
+          yield* git(child, "fetch", workspaceRoot, "main");
+          yield* git(child, "checkout", "--detach", "FETCH_HEAD");
         }
+        if (phase === "ready") yield* git(child, "checkout", "--detach", tip);
         const folders = yield* Layer.build(
           layerTaskFoldersWithGit({
             workspaceRoot,
@@ -2965,7 +2973,9 @@ effectIt.live(
         expect(harness.createWorktree).not.toHaveBeenCalled();
         expect(harness.markSetupPending).not.toHaveBeenCalled();
         expect(harness.setupDone).not.toHaveBeenCalled();
-        expect(yield* fileSystem.exists(path.join(child, ".git"))).toBe(phase === "ready");
+        expect(yield* fileSystem.exists(path.join(child, ".git"))).toBe(
+          phase === "ready" || phase === "wrong revision",
+        );
         if (!ready)
           expect(harness.projection().turnItems).toMatchObject([
             { type: "error", failure: { message: expect.stringContaining("submodules") } },

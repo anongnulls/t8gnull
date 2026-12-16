@@ -1174,7 +1174,7 @@ export const layer: Layer.Layer<
             .pipe(Effect.orElseSucceed(() => true))))
       ) {
         const ready = yield* Effect.result(
-          requireWorktreeSubmodules(taskFolders, worktreePath, { projectId }),
+          requireWorktreeSubmodules(taskFolders, worktreePath, { projectId, allowUnborn: true }),
         );
         if (ready._tag === "Failure") {
           const missing = !(yield* fileSystem

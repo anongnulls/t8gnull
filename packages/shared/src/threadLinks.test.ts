@@ -116,6 +116,33 @@ describe("thread links", () => {
     expect(links).toEqual(["[Project] Set up API key"]);
   });
 
+  it.each([
+    ["list item", "- next"],
+    ["heading", "## next"],
+    ["fence", "~~~\n~~~"],
+    ["blank line", ""],
+  ])("does not close a code span across a %s", (_, boundary) => {
+    const markdown = ["`start <t3-thread://v1/live>", boundary, "end`"].join("\n");
+    expect(replaceThreadLinks(markdown, () => "LINK")).toBe(
+      ["`start LINK", boundary, "end`"].join("\n"),
+    );
+  });
+
+  it("skips a code span followed by an indented code block and resumes in prose", () => {
+    const markdown =
+      "`<t3-thread://v1/span>`\n\n    <t3-thread://v1/block>\n\nSee <t3-thread://v1/live>";
+    expect(replaceThreadLinks(markdown, () => "LINK")).toBe(
+      "`<t3-thread://v1/span>`\n\n    <t3-thread://v1/block>\n\nSee LINK",
+    );
+  });
+
+  it.each(["\r\n", "\r"])("preserves code spans across a %j line ending", (ending) => {
+    const markdown = ["`start", "<t3-thread://v1/span>` See <t3-thread://v1/live>"].join(ending);
+    expect(replaceThreadLinks(markdown, () => "LINK")).toBe(
+      ["`start", "<t3-thread://v1/span>` See LINK"].join(ending),
+    );
+  });
+
   it("leaves links inside code spans and fences as written", () => {
     const markdown = [
       "Live [old](t3-thread://v1/t1), literal `[old](t3-thread://v1/t1)`.",

@@ -339,6 +339,8 @@ export const GitPreparePullRequestThreadResult = Schema.Struct({
   worktreePath: NonBlankString.pipe(Schema.NullOr),
   /** False when local commits or edits prevented a reused worktree from reaching the PR head. */
   isOnPullRequestHead: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(true))),
+  /** Review and initialize required submodules before using this worktree, then retry. */
+  submodulesDeferred: Schema.optional(Schema.Boolean),
 });
 export type GitPreparePullRequestThreadResult = typeof GitPreparePullRequestThreadResult.Type;
 

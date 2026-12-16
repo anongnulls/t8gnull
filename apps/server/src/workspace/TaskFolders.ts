@@ -20,11 +20,7 @@ import {
   type WorktreeLayoutCommandKind,
   T3_PROJECT_FILE_NAME,
 } from "@t3tools/contracts";
-import {
-  hasProjectSettingsOverrides,
-  resolveProjectFileBackedSetting,
-  resolveProjectSettings,
-} from "@t3tools/shared/projectSettings";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { flattenTemporaryWorktreeBranchName, isTemporaryWorktreeBranch } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
@@ -52,8 +48,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
-import { countGitlinks } from "../vcs/gitlinkCount.ts";
-import { PreparingThread } from "../vcs/threadCheckout.ts";
+import { makeCheckSubmodules, type SubmoduleSettingsSource } from "./WorktreeSubmodules.ts";
 import {
   removeEmptyDirectory,
   type RemoveEmptyDirectoryError,
@@ -124,9 +119,6 @@ interface TaskFolderCheckout {
   /** The checkout this is a worktree of. */
   readonly repositoryPath: string;
 }
-
-/** A bound standalone thread already knows its project. Task members use their own repositories. */
-export type SubmoduleSettingsSource = string | { readonly projectId: ProjectId };
 
 export class TaskFolders extends Context.Service<
   TaskFolders,
@@ -1251,135 +1243,7 @@ const make = Effect.gen(function* () {
     };
   });
 
-  // Layout commands own their checkouts. Inspect the same committed settings as a fresh checkout,
-  // even when sparse patterns omit the files, and never run an update while checking readiness.
-  const checkSubmodules: TaskFolders["Service"]["checkSubmodules"] = Effect.fn(
-    "TaskFolders.checkSubmodules",
-  )(
-    function* (worktreePath, source = worktreePath) {
-      const root = yield* fileSystem.realPath(worktreePath);
-      const pending = [root];
-      let recursive = true;
-      // Inspect every checkout with its own guarded Git configuration. Recursive Git helpers
-      // could enter a child repository without applying that repository's preparation policy.
-      while (pending.length > 0) {
-        const cwd = pending.pop()!;
-        if (!(yield* isRepository(cwd))) return false;
-        const read = (...args: string[]) =>
-          gitDriver
-            .execute({ operation: "TaskFolders.checkSubmodules", cwd, args })
-            .pipe(Effect.map((result) => (result.stdoutTruncated ? null : result.stdout)));
-        // A scratch thread can run git init before its first commit, with or
-        // without staged files. Never apply this exception to a gitfile, a
-        // task member or an unpopulated submodule.
-        if (
-          cwd === root &&
-          typeof source !== "string" &&
-          (yield* fileSystem.stat(path.join(cwd, ".git"))).type === "Directory"
-        ) {
-          // Resolve the ref without peeling. A ref to a missing object still
-          // has an ID and must fail the committed-tree check below.
-          const head = yield* gitDriver.execute({
-            operation: "TaskFolders.checkSubmodules",
-            cwd,
-            args: ["--git-dir=.git", "rev-parse", "--verify", "--quiet", "HEAD"],
-            allowNonZeroExit: true,
-          });
-          if (head.exitCode !== 0) {
-            if (head.exitCode !== 1 || head.stdout || head.stderr) return false;
-            const target = yield* read("--git-dir=.git", "symbolic-ref", "--quiet", "HEAD");
-            return target?.startsWith("refs/heads/") === true;
-          }
-        }
-        // A stopped clone can already have the right HEAD but still lack its index and files.
-        const index = (yield* read("rev-parse", "--git-path", "index"))?.trimEnd();
-        if (!index || (yield* fileSystem.stat(path.resolve(cwd, index))).type !== "File")
-          return false;
-        const files = (yield* read(
-          "ls-tree",
-          "-z",
-          "--name-only",
-          "HEAD^{commit}",
-          "--",
-          ".gitmodules",
-          T3_PROJECT_FILE_NAME,
-        ))?.split("\0");
-        if (!files) return false;
-        if (!recursive) continue;
-        if (cwd === root) {
-          const current = yield* settings.getSettings;
-          let projectId: ProjectId | null = null;
-          if (typeof source !== "string") projectId = source.projectId;
-          else if (hasProjectSettingsOverrides(current)) {
-            const project = yield* projects.findActiveByWorkspaceRoot(source);
-            projectId = Option.getOrNull(project)?.projectId ?? null;
-          }
-          const setting = resolveProjectSettings(current, projectId).settings.worktreeSubmodules;
-          const config =
-            setting === null && files.includes(T3_PROJECT_FILE_NAME)
-              ? yield* read("show", `HEAD:${T3_PROJECT_FILE_NAME}`)
-              : "";
-          if (config === null) return false;
-          const { value: mode } = resolveProjectFileBackedSetting(
-            "worktreeSubmodules",
-            setting,
-            config ? parseT3ProjectFile(config) : null,
-          );
-          if (mode === "none") return true;
-          recursive = mode === "recursive";
-        }
-
-        // Enumerate HEAD independently of .gitmodules. A missing mapping cannot
-        // turn an unavailable dependency into a checkout ready for setup.
-        const expected = yield* countGitlinks(gitDriver.execute, cwd);
-        if (expected === null) return false;
-        if (expected === 0) continue;
-        if (!files.includes(".gitmodules")) return false;
-        const modules = yield* read(
-          "config",
-          "--no-includes",
-          "-z",
-          "--blob",
-          "HEAD:.gitmodules",
-          "--list",
-        );
-        if (modules === null) return false;
-        const paths = modules.split("\0").flatMap((record) => {
-          const newline = record.indexOf("\n");
-          return newline > 0 && /^submodule\..+\.path$/i.test(record.slice(0, newline))
-            ? [record.slice(newline + 1)]
-            : [];
-        });
-        if (!paths.length) return false;
-        const links = yield* read("--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", ...paths);
-        if (links === null) return false;
-        // A stale declaration without a gitlink is harmless. Only count distinct,
-        // exact matches and reject links out of the parent checkout.
-        const mapped = new Set(paths);
-        const children = new Set<string>();
-        for (const entry of links.split("\0")) {
-          if (!entry.startsWith("160000 ")) continue;
-          const relative = entry.slice(entry.indexOf("\t") + 1);
-          if (!mapped.has(relative)) return false;
-          children.add(relative);
-        }
-        if (children.size !== expected) return false;
-        for (const relative of children) {
-          const child = path.resolve(cwd, relative);
-          if (
-            child === cwd ||
-            !isWithinRoot(path, child, cwd) ||
-            (yield* fileSystem.realPath(child)) !== child
-          )
-            return false;
-          pending.push(child);
-        }
-      }
-      return true;
-    },
-    Effect.provideService(PreparingThread, true),
-    Effect.orElseSucceed(() => false),
-  );
+  const checkSubmodules = yield* makeCheckSubmodules;
 
   const create: TaskFolders["Service"]["create"] = Effect.fn("TaskFolders.create")(
     function* (input) {

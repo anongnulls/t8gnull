@@ -38,6 +38,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   EventId,
   GitCommandError,
+  GitPreparePullRequestThreadResult,
   MessageId,
   PullRequestOperationError,
   ProjectId,
@@ -81,6 +82,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as GitManager from "./GitManager.ts";
 
 const decodeCodexSettings = Schema.decodeEffect(CodexSettings);
+const decodePreparedPullRequest = Schema.decodeEffect(GitPreparePullRequestThreadResult);
 
 /** A change request the fake host reports. Omitted fields read as an open, undated request. */
 type FakeChangeRequest = Omit<ChangeRequest, "provider" | "state" | "updatedAt"> & {
@@ -4621,8 +4623,11 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     (operation) =>
       Effect.gen(function* () {
         const gate = {
+          // Thread preparation prepends per-command Git configuration.
           matches: (args: ReadonlyArray<string>) =>
-            args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "HEAD^{commit}",
+            args.at(-3) === "rev-parse" &&
+            args.at(-2) === "--verify" &&
+            args.at(-1) === "HEAD^{commit}",
           reached: yield* Deferred.make<void>(),
           release: yield* Deferred.make<void>(),
         };
@@ -4910,6 +4915,94 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
+  it.effect.each(["fetched", "local branch", "moved", "disabled"] as const)(
+    "reports PR worktree dependencies before allowing setup (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir("pr-project-");
+        yield* initRepo(cwd);
+        const remote = yield* createBareRemote();
+        yield* runGit(cwd, ["remote", "add", "origin", remote]);
+        yield* runGit(cwd, ["push", "-u", "origin", "main"]);
+        const branch = "feature/with-library";
+        yield* runGit(cwd, ["checkout", "-b", branch]);
+        const library = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        NodeFS.writeFileSync(
+          NodePath.join(cwd, ".gitmodules"),
+          '[submodule "library"]\npath = library\nurl = ../library\n',
+        );
+        yield* runGit(cwd, ["add", ".gitmodules"]);
+        yield* runGit(cwd, ["update-index", "--add", "--cacheinfo", `160000,${library},library`]);
+        yield* runGit(cwd, ["commit", "-m", "Add library"]);
+        const headSha = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        yield* runGit(cwd, ["push", "origin", "HEAD:refs/pull/42/head"]);
+        yield* runGit(cwd, ["checkout", "main"]);
+        if (scenario === "moved") {
+          yield* runGit(cwd, ["branch", "-f", branch, "main"]);
+          const path = NodePath.join(yield* makeTempDir("pr-existing-"), "checkout");
+          yield* runGit(cwd, ["worktree", "add", path, branch]);
+        } else if (scenario !== "local branch") {
+          yield* runGit(cwd, ["branch", "-D", branch]);
+        }
+        const setups: string[] = [];
+        const { manager } = yield* makeManager({
+          providerScenario: {
+            pullRequest: {
+              number: 42,
+              title: "Add library",
+              url: "https://github.com/example/project/pull/42",
+              baseRefName: "main",
+              headRefName: branch,
+              headSha,
+            },
+          },
+          serverSettings: { worktreeSubmodules: scenario === "disabled" ? "none" : "recursive" },
+          setupScriptRunner: {
+            runForThread: ({ worktreePath }) =>
+              Effect.sync(() => {
+                setups.push(worktreePath);
+                return { status: "no-script" as const };
+              }),
+          },
+        });
+        const workflow = yield* GitWorkflowService.make.pipe(
+          Effect.provideService(GitManager.GitManager, manager),
+          Effect.provide(VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer))),
+        );
+        const input = {
+          cwd,
+          reference: "42",
+          mode: "worktree" as const,
+          threadId: asThreadId("review"),
+        };
+        const prepared = yield* workflow.preparePullRequestThread(input);
+        expect(prepared.isOnPullRequestHead).toBe(true);
+        const path = prepared.worktreePath!;
+        expect(NodeFS.existsSync(NodePath.join(path, "library", ".git"))).toBe(false);
+        if (scenario === "disabled") {
+          expect(setups).toEqual([path]);
+          expect(prepared.submodulesDeferred).toBeUndefined();
+          return;
+        }
+        expect(setups).toEqual([]);
+        expect((yield* decodePreparedPullRequest(prepared)).submodulesDeferred).toBe(true);
+        // Review tasks can reuse the checkout without supplying a thread ID.
+        const retry = { cwd, reference: "42", mode: "worktree" as const };
+        const waiting = yield* workflow.preparePullRequestThread(retry);
+        expect(waiting.worktreePath).toBe(path);
+        expect(waiting.submodulesDeferred).toBe(true);
+        // Restoring the shared repository template gives the child the exact gitlink commit.
+        const child = NodePath.join(path, "library");
+        yield* initRepo(child);
+        expect((yield* runGit(child, ["rev-parse", "HEAD"])).stdout.trim()).toBe(library);
+        const ready = yield* workflow.preparePullRequestThread(input);
+        expect(ready.worktreePath).toBe(path);
+        expect(ready.isOnPullRequestHead).toBe(true);
+        expect(ready.submodulesDeferred).toBeUndefined();
+        expect(setups).toEqual([]);
+      }),
+  );
+
   it.effect("prepares a worktree from the head branch when the host has no pull ref", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("t3code-git-manager-");
@@ -5007,7 +5100,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
-  it.effect.each([{ blocker: null }])(
+  it.effect.each([{ blocker: null }, { blocker: "t8gnull" }])(
     "preserves fork upstream tracking when preparing a worktree PR thread (local branch $blocker)",
     ({ blocker }) =>
       Effect.gen(function* () {
@@ -5025,7 +5118,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(repoDir, ["push", "-u", "fork-seed", "feature/pr-fork"]);
         yield* runGit(repoDir, ["checkout", "main"]);
         const mainHead = (yield* runGit(repoDir, ["rev-parse", "main"])).stdout.trim();
-        // A local branch owning a parent of the generated `t3code/pr-<n>/<head>` ref must not block checkout.
+        // A local branch owning a parent of the generated `t8gnull/pr-<n>/<head>` ref must not block checkout.
         if (blocker !== null) yield* runGit(repoDir, ["branch", blocker]);
 
         const { manager } = yield* makeManager({
@@ -5505,7 +5598,10 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
-  it.effect.each([{ isCrossRepository: false, padding: 0 }])(
+  it.effect.each([
+    { isCrossRepository: false, padding: 0 },
+    { isCrossRepository: true, padding: 0 },
+  ])(
     "reuses an existing PR worktree with $padding preceding matching branches (fork: $isCrossRepository)",
     ({ isCrossRepository, padding }) =>
       Effect.gen(function* () {
@@ -5520,7 +5616,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           yield* runGit(repoDir, ["push", "fork-seed", "main:pr-pagination"]);
         }
         const headBranch = "pr-pagination";
-        const localBranch = isCrossRepository ? "t3code/pr-78/pr-pagination" : headBranch;
+        const localBranch = isCrossRepository ? "t8gnull/pr-78/pr-pagination" : headBranch;
         yield* runGit(repoDir, ["branch", localBranch]);
         yield* runGit(repoDir, ["push", "origin", `${localBranch}:refs/pull/78/head`]);
         const worktreePath = NodePath.join(repoDir, "existing-pr");
@@ -5763,7 +5859,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       expect((yield* runGit(mainWorktreePath, ["branch", "--show-current"])).stdout.trim()).toBe(
         "main",
       );
-      expect(result.branch).toBe("t3code/pr-94/main");
+      expect(result.branch).toBe("t8gnull/pr-94/main");
       expect(result.worktreePath).not.toBeNull();
       const prWorktreePath = result.worktreePath ?? "";
       expect(NodeFS.realpathSync.native(prWorktreePath)).not.toBe(
@@ -5806,7 +5902,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         "worktree",
         "add",
         "-b",
-        "t3code/pr-83/feature/pr-reused-fork",
+        "t8gnull/pr-83/feature/pr-reused-fork",
         worktreePath,
         "feature/pr-reused-fork",
       ]);
@@ -5843,7 +5939,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       expect(result.worktreePath && NodeFS.realpathSync.native(result.worktreePath)).toBe(
         NodeFS.realpathSync.native(worktreePath),
       );
-      expect(result.branch).toBe("t3code/pr-83/feature/pr-reused-fork");
+      expect(result.branch).toBe("t8gnull/pr-83/feature/pr-reused-fork");
       expect((yield* runGit(worktreePath, ["branch", "--show-current"])).stdout.trim()).toBe(
         result.branch,
       );

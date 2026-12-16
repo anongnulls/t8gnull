@@ -1,8 +1,39 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { classifyToolActivity, mergeToolActivityData, webPageDestination } from "./toolActivity.ts";
+import {
+  classifyToolActivity,
+  deriveToolActivityPresentation,
+  mergeToolActivityData,
+  webPageDestination,
+} from "./toolActivity.ts";
 
 describe("toolActivity", () => {
+  it("removes only a trailing exit code marker from tool output", () => {
+    const title = "Build";
+    const output = "First <exited with exit code 1>\nRetry succeeded";
+    expect(
+      deriveToolActivityPresentation({
+        title,
+        detail: `${output}\n  <exited with exit code 12>  `,
+      }),
+    ).toEqual({ summary: title, detail: output });
+    expect(deriveToolActivityPresentation({ title, detail: "<exited with exit code 0>" })).toEqual({
+      summary: title,
+    });
+  });
+
+  it.each(["complete", "completed", "started"])(
+    "suppresses repeated titles with a %s suffix regardless of whitespace",
+    (suffix) => {
+      const title = "Build project";
+      for (const detail of [`${title} ${suffix}`, `  Build\tproject  \n${suffix}  `]) {
+        expect(deriveToolActivityPresentation({ title, detail })).toEqual({ summary: title });
+      }
+      const detail = `${title} ${suffix} with warnings`;
+      expect(deriveToolActivityPresentation({ title, detail })).toEqual({ summary: title, detail });
+    },
+  );
+
   it("extracts only the requested web host and ignores non-web targets", () => {
     expect(webPageDestination("https://Docs.Example.org:8080/a?query=test#fragment")).toEqual({
       requestedHost: "docs.example.org",

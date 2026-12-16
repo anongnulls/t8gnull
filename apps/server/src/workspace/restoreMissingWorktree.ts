@@ -30,6 +30,7 @@ import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
 import * as TaskFolders from "./TaskFolders.ts";
+import type { SubmoduleSettingsSource } from "./WorktreeSubmodules.ts";
 import { TerminalCwdRecovery } from "../terminal/Manager.ts";
 
 export const SUBMODULE_SETUP_REQUIRED =
@@ -40,10 +41,10 @@ export const SUBMODULE_SETUP_REQUIRED =
 export const requireWorktreeSubmodules = Effect.fn("requireWorktreeSubmodules")(function* (
   folders: TaskFolders.TaskFolders["Service"],
   worktreePath: string,
-  source: TaskFolders.SubmoduleSettingsSource,
+  source: SubmoduleSettingsSource,
 ) {
   const task = yield* folders.find(worktreePath);
-  const check = (checkout: string, settings: TaskFolders.SubmoduleSettingsSource) =>
+  const check = (checkout: string, settings: SubmoduleSettingsSource) =>
     folders.checkSubmodules(checkout, settings).pipe(
       Effect.filterOrFail(
         (ready) => ready,

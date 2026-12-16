@@ -314,7 +314,7 @@ export function usePreparePullRequestThreadAction(scope: SourceControlActionScop
         ),
       );
     }
-    return preparePullRequestThread({
+    const result = await preparePullRequestThread({
       environmentId: target.environmentId,
       input: {
         cwd: target.cwd,
@@ -323,6 +323,20 @@ export function usePreparePullRequestThreadAction(scope: SourceControlActionScop
         ...(input.threadId ? { threadId: input.threadId } : {}),
       },
     });
+    // Both the thread dialog and review drafts treat a successful action as ready for use.
+    if (result._tag === "Success" && result.value.submodulesDeferred) {
+      const path = result.value.worktreePath ?? target.cwd;
+      return AsyncResult.failure<never, Error>(
+        Cause.fail(
+          new Error(
+            m(
+              msg`Review and initialize the required submodules in ${path}, then retry the checkout.`,
+            ),
+          ),
+        ),
+      );
+    }
+    return result;
   };
   return useAction({
     kind: "preparePullRequestThread",
