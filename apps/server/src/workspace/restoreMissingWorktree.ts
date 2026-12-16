@@ -1,5 +1,6 @@
 import {
   ThreadId,
+  TerminalCwdStatError,
   type OrchestrationV2LinkOrigin,
   type Project,
   type ProjectId,
@@ -35,9 +36,13 @@ export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateEr
     worktreePath: Schema.String,
     branch: Schema.String,
     cause: Schema.Defect(),
+    incomplete: Schema.optional(Schema.Boolean),
   },
 ) {
   override get message(): string {
+    if (this.incomplete) {
+      return `The checkout at ${this.worktreePath} is incomplete. Review existing files and finish the checkout of '${this.branch}' before retrying.`;
+    }
     return `Could not recreate the worktree for branch '${this.branch}' at ${this.worktreePath}.`;
   }
 }
@@ -71,7 +76,31 @@ interface WorktreeThread {
   readonly linkOrigin?: OrchestrationV2LinkOrigin | undefined;
 }
 
-export const makeRestoreMissingWorktree = Effect.gen(function* () {
+// Registration installs a gitfile before checkout starts. The linked index is
+// committed only after the files are populated. Never reset a partial checkout
+// automatically: files left by the user or a failed conversion may already exist.
+const linkedAdminDir = Effect.fn("restoreMissingWorktree.linkedAdminDir")(
+  function* (fs: FileSystem.FileSystem, path: Path.Path, worktreePath: string) {
+    const target = parseGitfileTarget(yield* fs.readFileString(path.join(worktreePath, ".git")));
+    return target === undefined ? null : path.resolve(worktreePath, target);
+  },
+  Effect.orElseSucceed(() => null),
+);
+const unfinishedCheckout = Effect.fn("restoreMissingWorktree.unfinishedCheckout")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  worktreePath: string,
+) {
+  const admin = yield* linkedAdminDir(fs, path, worktreePath);
+  return (
+    admin !== null &&
+    !(yield* fs.exists(path.join(admin, "index")).pipe(Effect.orElseSucceed(() => false)))
+  );
+});
+
+export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree")(function* (
+  markSetupPending: (worktreePath: string) => Effect.Effect<void>,
+) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
@@ -142,15 +171,24 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
 
   const pendingSubmodulesMark = Effect.fn("restoreMissingWorktree.pendingSubmodulesMark")(
     function* (worktreePath: string) {
-      const adminDir = parseGitfileTarget(
-        yield* fileSystem.readFileString(path.join(worktreePath, ".git")),
-      );
-      return adminDir === undefined
-        ? null
-        : path.join(path.resolve(worktreePath, adminDir), PENDING_SUBMODULES_MARK);
+      const adminDir = yield* linkedAdminDir(fileSystem, path, worktreePath);
+      return adminDir === null ? null : path.join(adminDir, PENDING_SUBMODULES_MARK);
     },
-    Effect.orElseSucceed(() => null),
   );
+  const checkRegistration = Effect.fn("restoreMissingWorktree.checkRegistration")(function* (
+    worktreePath: string,
+    branch: string,
+    setupPath: string,
+  ) {
+    if (!(yield* unfinishedCheckout(fileSystem, path, worktreePath))) return;
+    yield* markSetupPending(setupPath);
+    return yield* new WorktreeRecreateError({
+      worktreePath,
+      branch,
+      incomplete: true,
+      cause: "Missing linked worktree index",
+    });
+  });
   const recordPendingSubmodules = Effect.fn("restoreMissingWorktree.recordPendingSubmodules")(
     function* (worktreePath: string) {
       const mark = yield* pendingSubmodulesMark(worktreePath);
@@ -165,15 +203,17 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
     },
     Effect.orElseSucceed(() => null),
   );
-  const finishPendingSubmodules = Effect.fn("restoreMissingWorktree.finishPendingSubmodules")(
-    function* (checkout: { readonly cwd: string; readonly worktreePath: string }) {
-      const mark = yield* findPendingSubmodules(checkout.worktreePath);
-      if (mark === null) return;
-      yield* Effect.logWarning("finishing an interrupted worktree checkout", checkout);
-      yield* gitWorkflow.updateWorktreeSubmodules(checkout);
-      yield* fileSystem.remove(mark, { force: true });
-    },
-  );
+  // Initializing nested repositories requires a separate trust decision. Keep a
+  // durable manual handoff without scheduling setup again on every provider turn.
+  const deferSubmodules = Effect.fn("restoreMissingWorktree.deferSubmodules")(function* (
+    worktreePath: string,
+    mark: string,
+  ) {
+    yield* Effect.logWarning("Review and initialize submodules manually after worktree recovery.", {
+      worktreePath,
+    });
+    yield* fileSystem.rename(mark, path.join(path.dirname(mark), "t3-submodules-manual"));
+  });
 
   const resolveRecreateBase = Effect.fn("restoreMissingWorktree.resolveRecreateBase")(function* (
     cwd: string,
@@ -247,8 +287,13 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
     input: Parameters<typeof addCheckout>[0],
   ) {
     let mark: string | null = null;
+    let deferred = false;
     yield* addCheckout(input, {
       progress: {
+        onSubmodulesFinished: ({ ok }) =>
+          Effect.sync(() => {
+            deferred = !ok;
+          }),
         onWorktreeClaimed: (worktreePath) =>
           recordPendingSubmodules(worktreePath).pipe(
             Effect.map((pending) => {
@@ -265,7 +310,10 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
           : recordPendingSubmodules(input.worktreePath).pipe(Effect.ignore({ log: true })),
       ),
     );
-    if (mark !== null) yield* fileSystem.remove(mark, { force: true });
+    if (mark !== null) {
+      if (deferred) yield* deferSubmodules(input.worktreePath, mark);
+      else yield* fileSystem.remove(mark, { force: true });
+    }
   });
 
   return Effect.fn("restoreMissingWorktree")(
@@ -323,7 +371,12 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
                     worktreePath: repository.worktreePath,
                   })),
                 ],
-                finishPendingSubmodules,
+                (checkout) =>
+                  Effect.gen(function* () {
+                    yield* checkRegistration(checkout.worktreePath, branch, worktreePath);
+                    const mark = yield* findPendingSubmodules(checkout.worktreePath);
+                    if (mark !== null) yield* deferSubmodules(checkout.worktreePath, mark);
+                  }),
                 { discard: true },
               ),
             ),
@@ -338,20 +391,20 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
       }
       const exists = yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => true));
       const leftover = exists && (yield* isLeftoverFolder(worktreePath));
-      const pending = exists && !leftover && (yield* findPendingSubmodules(worktreePath)) !== null;
+      if (!(yield* isManagedWorktreePath(worktreePath))) return;
+      if (exists && !leftover) yield* checkRegistration(worktreePath, branch, worktreePath);
+      const pending = exists && !leftover ? yield* findPendingSubmodules(worktreePath) : null;
       const setupOwed = exists && !leftover && checkoutsAwaitingSetup.has(worktreePath);
-      if (
-        (exists && !leftover && !pending && !setupOwed) ||
-        !(yield* isManagedWorktreePath(worktreePath))
-      )
-        return;
+      if (exists && !leftover && !pending && !setupOwed) return;
       const project = yield* projects.getById(thread.projectId).pipe(
         Effect.map(Option.getOrUndefined),
         Effect.orElseSucceed(() => undefined),
       );
       if (project === undefined) return;
       if (pending) {
-        yield* finishPendingSubmodules({ cwd: project.workspaceRoot, worktreePath }).pipe(
+        // Preserve the setup handoff if the server stops during the marker transition.
+        yield* markSetupPending(worktreePath);
+        yield* deferSubmodules(worktreePath, pending).pipe(
           Effect.mapError((cause) => new WorktreeRecreateError({ worktreePath, branch, cause })),
         );
       } else if (!setupOwed) {
@@ -424,7 +477,6 @@ export const layerThreadWorktreeRestore = Layer.effect(
     const path = yield* Path.Path;
     const projects = yield* ProjectService.ProjectService;
     const { stateDir } = yield* ServerConfig.ServerConfig;
-    const restore = yield* makeRestoreMissingWorktree;
     // Sends and terminals restore before dispatch, so turn start finds the checkout present and
     // runs setup from this marker. It lives on disk, is keyed by checkout and is cleared only
     // once setup succeeds, so a failed, stopped or restarted setup runs again on the next turn.
@@ -455,6 +507,7 @@ export const layerThreadWorktreeRestore = Layer.effect(
         ),
       );
     });
+    const restore = yield* makeRestoreMissingWorktree(markSetupPending);
     const restoreLeased = Effect.fn("ThreadWorktreeRestore.restoreLeased")(
       function* (thread: WorktreeThread) {
         const result = yield* restore(thread);
@@ -520,6 +573,7 @@ export const makePrepareTerminalLaunch = Effect.fn(
 ) {
   const path = yield* Path.Path;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const fileSystem = yield* FileSystem.FileSystem;
   return Effect.fn("restoreMissingWorktree.prepareTerminalLaunch")(function* <
     Input extends {
       readonly threadId: string;
@@ -537,6 +591,17 @@ export const makePrepareTerminalLaunch = Effect.fn(
       !isWithinRoot(path, path.resolve(input.cwd ?? worktreePath), worktreePath)
     ) {
       return { input, recover: TerminalCwdRecovery.defaultValue() };
+    }
+    // A registered but unfinished folder exists, so the missing-cwd callback
+    // below would never run. Recheck under the restore lease before spawning.
+    if (thread.branch !== null && (yield* unfinishedCheckout(fileSystem, path, worktreePath))) {
+      yield* worktreeRestore
+        .restore(thread)
+        .pipe(
+          Effect.mapError(
+            (cause) => new TerminalCwdStatError({ cwd: input.cwd ?? worktreePath, cause }),
+          ),
+        );
     }
     const recover = (error: TerminalCwdNotFoundError) =>
       worktreeRestore.restoreLeased(thread).pipe(

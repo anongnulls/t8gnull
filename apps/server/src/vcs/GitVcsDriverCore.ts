@@ -60,6 +60,8 @@ import {
   checkoutKeyPattern,
   checkoutOverrides,
   checkoutSnapshot,
+  protocolPattern,
+  threadProtocols,
 } from "./threadCheckout.ts";
 import { isLocalGitRemote, withLocalGit } from "./localGit.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
@@ -1530,12 +1532,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     input: GitVcsDriver.ExecuteGitInput,
     env: NodeJS.ProcessEnv,
   ) {
-    const probe = (args: string[]) =>
+    const probe = (args: string[], trial?: NodeJS.ProcessEnv) =>
       executeRaw({
         operation: "GitVcsDriver.checkoutConfig",
         cwd: input.cwd,
         args: [...checkoutConfig, ...args],
-        env: { GIT_CONFIG: undefined, GIT_NO_LAZY_FETCH: "1" },
+        env: { ...trial, GIT_CONFIG: undefined, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+        ...(trial ? { timeoutMs: null } : {}),
         allowNonZeroExit: true,
       }).pipe(
         Effect.provideService(PreparingThread, false),
@@ -1552,6 +1555,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       index += input.args[index] === "-c" ? 2 : 1;
     }
     const subcommand = input.args[index];
+    const inherited = {
+      GIT_ALLOW_PROTOCOL: env.GIT_ALLOW_PROTOCOL,
+      GIT_PROTOCOL_FROM_USER: env.GIT_PROTOCOL_FROM_USER,
+    };
+    env.GIT_ALLOW_PROTOCOL = "";
     if (
       (subcommand === "checkout" && input.args.length === index + 1) ||
       subcommand === "read-tree" ||
@@ -1561,6 +1569,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         Effect.mapError(unsafe),
       );
       if (!snapshot) return yield* unsafe();
+      if (subcommand === "read-tree" && input.args[index + 1] === "-m") {
+        // Git can remove files before reporting a required conversion failure. Try the
+        // destination tree with the same configuration, but a disposable index and cwd.
+        const staging = path.join(snapshot.env.GIT_DIR, "trial");
+        yield* fileSystem.makeDirectory(staging).pipe(Effect.mapError(unsafe));
+        const trial = yield* probe(
+          [...snapshot.settings, "read-tree", "--reset", "-u", input.args.at(-1)!],
+          {
+            ...snapshot.env,
+            GIT_WORK_TREE: staging,
+            GIT_INDEX_FILE: path.join(snapshot.env.GIT_DIR, "trial-index"),
+          },
+        );
+        if (trial.exitCode !== 0) return yield* unsafe();
+      }
       Object.assign(env, snapshot.env);
       return [...checkoutConfig, ...snapshot.settings, ...input.args];
     }
@@ -1579,6 +1602,23 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ? checkoutOverrides(listed.stdout, fetching)
         : null;
     if (!overrides) return yield* unsafe();
+    if (fetching) {
+      const policy = yield* probe([
+        ...input.args.slice(0, index),
+        "config",
+        "--null",
+        "--get-regexp",
+        protocolPattern,
+      ]);
+      if (
+        policy.stdoutTruncated ||
+        (policy.exitCode !== 0 && !(policy.exitCode === 1 && !policy.stdout))
+      )
+        return yield* unsafe();
+      const allowed = threadProtocols(policy.stdout, inherited);
+      if (allowed === null) return yield* unsafe();
+      env.GIT_ALLOW_PROTOCOL = allowed;
+    }
     const args = [...input.args];
     if (subcommand === "diff" || subcommand === "show" || subcommand === "log") {
       args.splice(index + 1, 0, "--no-ext-diff", "--no-textconv");
@@ -1628,10 +1668,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }
         // On the command line, which every Git reads and which wins over all other configuration.
         if (preparing) {
-          const allowed = env.GIT_ALLOW_PROTOCOL?.split(":");
-          env.GIT_ALLOW_PROTOCOL = ["file", "http", "https", "ssh", "git"]
-            .filter((name) => !allowed || allowed.includes(name))
-            .join(":");
           env.GIT_NO_LAZY_FETCH = "1";
           env.GIT_TERMINAL_PROMPT = "0";
           env.GIT_EXTERNAL_DIFF = undefined;
@@ -9235,16 +9271,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           return { headCommit: lockedHead, moved: false, onTarget: false };
         }
 
-        if (!isAncestor) {
-          // Retain the reset-away commit; rewritten remote heads no longer provide a path back.
-          yield* executeGit(
-            "GitVcsDriver.refreshCheckedOutBranch.keepPrevious",
-            input.cwd,
-            ["update-ref", "refs/t8gnull/pre-refresh", headCommit],
-            { fallbackErrorDetail: "git failed to record the previous checkout commit" },
-          );
-        }
-
         const lockedIndex = { GIT_INDEX_FILE: lockPath };
         const checkout = (from: string, to: string) =>
           executeGit(
@@ -9263,20 +9289,32 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         yield* Effect.uninterruptible(
           Effect.gen(function* () {
             yield* checkout(headCommit, input.targetCommit);
-            // Moves only the branch HEAD named under the lock, and only from the commit just checked.
-            yield* executeGit(
-              "GitVcsDriver.refreshCheckedOutBranch.moveRef",
-              input.cwd,
-              [
-                "update-ref",
-                "-m",
-                `refresh: moving to ${input.targetCommit}`,
-                ...(headRef === null ? ["--no-deref", "HEAD"] : [headRef]),
-                input.targetCommit,
-                headCommit,
-              ],
-              { fallbackErrorDetail: "git failed to move the branch onto the pull request head" },
-            ).pipe(
+            yield* Effect.gen(function* () {
+              if (!isAncestor) {
+                // Retain the reset-away commit; rewritten remote heads no longer provide a path back.
+                yield* executeGit(
+                  "GitVcsDriver.refreshCheckedOutBranch.keepPrevious",
+                  input.cwd,
+                  ["update-ref", "refs/t8gnull/pre-refresh", headCommit],
+                  { fallbackErrorDetail: "git failed to record the previous checkout commit" },
+                );
+              }
+
+              // Moves only the branch HEAD named under the lock, and only from the commit just checked.
+              yield* executeGit(
+                "GitVcsDriver.refreshCheckedOutBranch.moveRef",
+                input.cwd,
+                [
+                  "update-ref",
+                  "-m",
+                  `refresh: moving to ${input.targetCommit}`,
+                  ...(headRef === null ? ["--no-deref", "HEAD"] : [headRef]),
+                  input.targetCommit,
+                  headCommit,
+                ],
+                { fallbackErrorDetail: "git failed to move the branch onto the pull request head" },
+              );
+            }).pipe(
               Effect.tapError(() => checkout(input.targetCommit, headCommit).pipe(Effect.ignore)),
             );
             yield* Effect.try({

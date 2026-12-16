@@ -538,6 +538,7 @@ it.layer(
     { method: "open", location: "managed" },
     { method: "attach", location: "managed" },
     { method: "open", location: "subdirectory" },
+    { method: "open", location: "unfinished" },
     { method: "open", location: "unmanaged" },
     { method: "open", location: "no-worktree" },
   ] as const)(
@@ -612,6 +613,20 @@ it.layer(
             ).pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, recover)),
           ),
         );
+        if (location === "unfinished") {
+          yield* fs.makeDirectory(cwd, { recursive: true });
+          const admin = path.join(baseDir, ".git", "worktrees", "feature");
+          yield* fs.makeDirectory(admin, { recursive: true });
+          yield* fs.writeFileString(path.join(cwd, ".git"), `gitdir: ${admin}\n`);
+          const error = yield* launch.pipe(Effect.flip);
+          assert.equal(error._tag, "TerminalCwdStatError");
+          assert.equal(creations, 0);
+          assert.equal(ptyAdapter.spawnInputs.length, 0);
+          expect(
+            yield* pendingSetup({ projectId: ProjectId.make("project-1"), worktreePath }),
+          ).toMatchObject({ worktreePath });
+          return;
+        }
         if (location === "unmanaged" || location === "no-worktree") {
           const error = yield* launch.pipe(Effect.flip);
           assert.deepEqual(error, new TerminalCwdNotFoundError({ cwd }));

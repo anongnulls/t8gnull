@@ -50,6 +50,33 @@ export function checkoutOverrides(records: string, fetching: boolean): string[] 
   return [...settings].flatMap((setting) => ["-c", setting]);
 }
 
+// GIT_ALLOW_PROTOCOL grants permission even when Git config denies it. Only pass
+// transports allowed by all three policies: Git, the parent and thread preparation.
+export const protocolPattern = "^protocol(\\.(file|http|https|ssh|git))?\\.allow$";
+
+export function threadProtocols(records: string, env: NodeJS.ProcessEnv): string | null {
+  const policies = new Map<string, string>();
+  const entries = records.split("\0");
+  if (entries.pop() !== "") return null;
+  for (const entry of entries) {
+    const [key, value, ...extra] = entry.split("\n");
+    if (!key || !value || extra.length || !new RegExp(protocolPattern).test(key)) return null;
+    policies.set(key, value.toLowerCase());
+  }
+  const inherited = env.GIT_ALLOW_PROTOCOL?.split(":");
+  const user = /^(true|yes|on|1)$/i.test(env.GIT_PROTOCOL_FROM_USER ?? "1");
+  return ["file", "http", "https", "ssh", "git"]
+    .filter((name) => {
+      if (inherited && !inherited.includes(name)) return false;
+      const permission =
+        policies.get(`protocol.${name}.allow`) ??
+        policies.get("protocol.allow") ??
+        (name === "file" ? "user" : "always");
+      return permission === "always" || (permission === "user" && user);
+    })
+    .join(":");
+}
+
 // File conversion consults arbitrarily named drivers. A list of names alone can become
 // stale between config discovery and checkout. Give Git only the pinned commit, existing
 // object store and the destination index, with a private, command-free configuration.

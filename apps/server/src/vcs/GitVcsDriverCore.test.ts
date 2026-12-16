@@ -1481,6 +1481,69 @@ describe("pullCurrentBranch", () => {
       ),
   );
 
+  it.effect(
+    "honors inherited and configured transport restrictions during thread preparation",
+    () =>
+      Effect.gen(function* () {
+        const { cwd } = yield* cloneBehindRemote;
+        const fetch = git(cwd, ["fetch", "origin"]).pipe(
+          Effect.provideService(PreparingThread, true),
+        );
+        for (const key of ["protocol.file.allow", "protocol.allow"]) {
+          yield* git(cwd, ["config", key, "never"]);
+          yield* withGitFileProtocol(fetch).pipe(Effect.flip);
+          yield* git(cwd, ["config", "--unset", key]);
+        }
+        yield* git(cwd, ["-c", "protocol.file.allow=never", "fetch", "origin"]).pipe(
+          Effect.provideService(PreparingThread, true),
+          Effect.flip,
+        );
+        const env = yield* HostProcess.Environment;
+        yield* fetch.pipe(
+          Effect.provideService(HostProcess.Environment, { ...env, GIT_ALLOW_PROTOCOL: "https" }),
+          Effect.flip,
+        );
+        yield* fetch.pipe(
+          Effect.provideService(HostProcess.Environment, { ...env, GIT_PROTOCOL_FROM_USER: "0" }),
+          Effect.flip,
+        );
+        yield* withGitFileProtocol(fetch);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("preflights required conversions before moving a reused thread checkout", () =>
+    Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["config", "filter.test.required", "true"]);
+      yield* git(cwd, ["config", "filter.test.smudge", "cat"]);
+      yield* git(cwd, ["config", "filter.test.clean", "cat"]);
+      for (const version of ["before", "after"]) {
+        if (version === "after") yield* writeTextFile(cwd, ".gitattributes", "z.bin filter=test\n");
+        for (const name of ["a.txt", "z.bin"]) yield* writeTextFile(cwd, name, version);
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", version]);
+      }
+      const targetCommit = yield* git(cwd, ["rev-parse", "HEAD"]);
+      yield* git(cwd, ["reset", "--hard", "HEAD^"]);
+      const originalCommit = yield* git(cwd, ["rev-parse", "HEAD"]);
+      const refresh = driver
+        .refreshCheckedOutBranch({ cwd, targetCommit })
+        .pipe(Effect.provideService(PreparingThread, true));
+      yield* refresh.pipe(Effect.flip);
+      assert.equal(yield* fs.readFileString(cwd + "/a.txt"), "before");
+      assert.equal(yield* fs.readFileString(cwd + "/z.bin"), "before");
+      assert.equal(yield* git(cwd, ["rev-parse", "HEAD"]), originalCommit);
+      assert.equal(yield* git(cwd, ["status", "--porcelain"]), "");
+      yield* git(cwd, ["config", "filter.test.required", "false"]);
+      assert.isTrue((yield* refresh).moved);
+      assert.equal(yield* fs.readFileString(cwd + "/a.txt"), "after");
+      assert.equal(yield* fs.readFileString(cwd + "/z.bin"), "after");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   // A slow smudge filter (LFS) can hold the checkout past 30 seconds; killing it there leaves a
   // half-updated working tree. The automatic pulls and pull request refresh use these defaults.
   it.effect.each(["pull", "read-tree"] as const)(

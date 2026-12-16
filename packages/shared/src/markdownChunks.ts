@@ -28,10 +28,10 @@ const DISPLAY_MATH_OPEN = /^ {0,3}\$\$/;
 // `$$x$$ text` is a paragraph that starts with inline math, not a display math block.
 const INLINE_MATH_LINE = /^ {0,3}(\${2,})[^$\r\n].*?(?<!\$)\1(?!\$)(?=[ \t]*[^ \t\r\n])/;
 // CommonMark HTML blocks of types 1-5 and display math run past blank lines until their closer.
-const SPANNING_BLOCKS: ReadonlyArray<readonly [open: RegExp, close: RegExp]> = [
+const SPANNING_BLOCKS: ReadonlyArray<readonly [open: RegExp, close: RegExp | string]> = [
   [/^ {0,3}<(?:script|pre|style|textarea)(?=[ \t>]|\r?$)/i, /<\/(?:script|pre|style|textarea)>/i],
   // "<!-->" and "<!--->" close themselves, so the closer is searched from just after "<!".
-  [/^ {0,3}<!--/, /--!?>/],
+  [/^ {0,3}<!--/, "-->"],
   [/^ {0,3}<\?/, /\?>/],
   [/^ {0,3}<!\[CDATA\[/, /\]\]>/],
   [/^ {0,3}<![A-Za-z]/, />/],
@@ -186,7 +186,10 @@ function blockCloser(line: string): ((line: string) => boolean) | null | undefin
     const opener = open.exec(line)?.[0];
     if (opener === undefined) continue;
     const offset = opener.endsWith("<!--") ? opener.length - 2 : opener.length;
-    return close.test(line.slice(offset)) ? null : (next) => close.test(next);
+    // Match the Markdown renderer, which treats --!> as comment content.
+    const closes = (text: string) =>
+      typeof close === "string" ? text.includes(close) : close.test(text);
+    return closes(line.slice(offset)) ? null : closes;
   }
   return HTML_BLOCK_TAG.test(line) ? closesAtBlankLine : undefined;
 }

@@ -395,6 +395,70 @@ effectIt.effect("restores a missing worktree before a send only under the worksp
   }).pipe(Effect.provide(layerRestoreLeaseTest())),
 );
 
+effectIt.effect(
+  "blocks an unfinished registration and hands pending submodules to the operator",
+  () =>
+    Effect.gen(function* () {
+      const worktreePath = `${managedWorktreesDir}/project/feature-restore`;
+      const thread = {
+        id: ThreadId.make("thread_interrupted_restore"),
+        projectId: ProjectId.make("project_interrupted_restore"),
+        worktreePath,
+        branch: "feature/restore",
+      };
+      const admin = "/tmp/provider-turn-start-project/.git/worktrees/feature-restore";
+      const files = new Set([worktreePath, worktreePath + "/.git"]);
+      const rebuild = () =>
+        ThreadWorktreeRestore.pipe(
+          Effect.provide(
+            layerThreadWorktreeRestore.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  layerNoTaskFolders,
+                  layerWorktreeLocation(),
+                  Layer.succeed(FileSystem.FileSystem, {
+                    exists: (target: string) => Effect.succeed(files.has(target)),
+                    realPath: (target: string) => Effect.succeed(normalize(target)),
+                    readFileString: () => Effect.succeed(`gitdir: ${admin}\n`),
+                    makeDirectory: () => Effect.void,
+                    writeFileString: (target: string) => Effect.sync(() => files.add(target)),
+                    remove: (target: string) => Effect.sync(() => files.delete(target)),
+                    rename: (from: string, to: string) =>
+                      Effect.sync(() => {
+                        expect(files.delete(from)).toBe(true);
+                        files.add(to);
+                      }),
+                  } as never),
+                  Layer.mock(GitWorkflow.GitWorkflowService)({}),
+                  Layer.mock(ProjectService.ProjectService)({
+                    getById: () =>
+                      Effect.succeedSome({
+                        workspaceRoot: "/tmp/provider-turn-start-project",
+                      } as never),
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+      const first = yield* rebuild();
+      expect((yield* first.restore(thread).pipe(Effect.flip)).message).toContain("incomplete");
+      // Manual recovery after an interrupted checkout must still hand off setup.
+      files.add(admin + "/index");
+      const resumed = yield* rebuild();
+      yield* resumed.restore(thread);
+      expect(yield* resumed.pendingSetup(thread)).toMatchObject({ worktreePath });
+      yield* resumed.setupDone(worktreePath);
+      files.add(admin + "/t3-submodules-pending");
+      yield* resumed.restore(thread);
+      expect(files.has(admin + "/t3-submodules-manual")).toBe(true);
+      expect(yield* resumed.pendingSetup(thread)).toMatchObject({ worktreePath });
+      yield* resumed.setupDone(worktreePath);
+      yield* resumed.restore(thread);
+      expect(yield* resumed.pendingSetup(thread)).toBeUndefined();
+    }),
+);
+
 effectIt.effect("hands a checkout left by a failed recreate to the next restore for setup", () => {
   const worktreePath = `${managedWorktreesDir}/project/feature-restore`;
   let checkedOut = false;
