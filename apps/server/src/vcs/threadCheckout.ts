@@ -198,3 +198,102 @@ export const checkoutSnapshot = Effect.fn("checkoutSnapshot")(function* (
     },
   };
 });
+
+// Give the trial and the live move the same immutable attribute sources. The
+// tracked rules come from each destination commit. Untracked rules are private
+// blobs in a temporary object store and are never added to the user's index.
+export const checkoutAttributes = Effect.fn("checkoutAttributes")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  probe: (
+    args: string[],
+    env?: NodeJS.ProcessEnv,
+  ) => ReturnType<GitVcsDriver.GitVcsDriver["Service"]["execute"]>,
+  settings: string[],
+  env: NodeJS.ProcessEnv & { GIT_DIR: string; GIT_WORK_TREE: string },
+  from: string,
+  to: string,
+) {
+  const global = path.join(env.GIT_DIR, "global-attributes");
+  yield* fs.writeFileString(global, "");
+  for (const key of ["GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"]) {
+    const resolved = yield* probe(["var", key]);
+    if (resolved.exitCode === 1 && !resolved.stdout) continue;
+    const file = resolved.stdout.replace(/\n$/, "");
+    if (resolved.exitCode !== 0 || resolved.stdoutTruncated || !file || /[\r\n\uFFFD]/.test(file))
+      return null;
+    const source = path.resolve(env.GIT_WORK_TREE, file);
+    if (source === "/dev/null" || !(yield* fs.exists(source))) continue;
+    if ((yield* fs.stat(source)).type !== "File") return null;
+    const contents = yield* fs.readFile(source);
+    yield* fs.writeFile(global, contents, { flag: "a" });
+    yield* fs.writeFileString(global, "\n", { flag: "a" });
+  }
+  settings.push("-c", `core.attributesfile=${global}`);
+
+  const local = yield* probe(
+    [...settings, "ls-files", "-z", "--others", "--", ":(glob,icase)**/.gitattributes"],
+    env,
+  );
+  const attributes = local.stdout.split("\0");
+  if (local.exitCode !== 0 || local.stdoutTruncated || attributes.pop() !== "") return null;
+  const root = yield* fs.realPath(env.GIT_WORK_TREE);
+  const blobs: Array<[string, string]> = [];
+  for (const file of attributes) {
+    if (
+      file.includes("\uFFFD") ||
+      path.isAbsolute(file) ||
+      file.split(/[\\/]/).some((part) => !part || part === "." || part === "..") ||
+      path.basename(file).toLowerCase() !== ".gitattributes"
+    )
+      return null;
+    const folder = path.join(root, path.dirname(file));
+    const source = path.join(folder, ".gitattributes");
+    if (path.basename(file) !== ".gitattributes") {
+      // Only a case-insensitive filesystem resolves this alias as Git's literal name.
+      if (
+        !(yield* fs.exists(source)) ||
+        (yield* fs.readDirectory(folder)).includes(".gitattributes")
+      )
+        continue;
+    }
+    const info = yield* fs.stat(source);
+    const real = yield* fs.realPath(source);
+    if (info.type !== "File" || real !== path.join(root, file)) return null;
+    const blob = yield* probe(["hash-object", "-w", "--no-filters", "--", source], env);
+    const oid = blob.stdout.trim();
+    if (blob.exitCode !== 0 || blob.stdoutTruncated || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(oid))
+      return null;
+    blobs.push([file.slice(0, -".gitattributes".length) + ".gitattributes", oid]);
+  }
+  if (!blobs.length) return { forward: to, reverse: from };
+
+  const index = {
+    ...env,
+    GIT_INDEX_FILE: path.join(env.GIT_DIR, "attribute-index"),
+    GIT_LITERAL_PATHSPECS: "1",
+  };
+  const overlay = Effect.fnUntraced(function* (revision: string) {
+    if ((yield* probe(["read-tree", revision], index)).exitCode !== 0) return null;
+    for (const [file, oid] of blobs) {
+      // Do not replace an ignored file with a newly tracked attribute file.
+      const tracked = yield* probe(["ls-files", "--", file], index);
+      if (tracked.exitCode !== 0 || tracked.stdout || tracked.stdoutTruncated) return null;
+      const updated = yield* probe(
+        ["update-index", "--add", "--cacheinfo", "100644", oid, file],
+        index,
+      );
+      if (updated.exitCode !== 0) return null;
+    }
+    const written = yield* probe(["write-tree"], index);
+    const tree = written.stdout.trim();
+    return written.exitCode === 0 &&
+      !written.stdoutTruncated &&
+      /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(tree)
+      ? tree
+      : null;
+  });
+  const forward = yield* overlay(to);
+  const reverse = yield* overlay(from);
+  return forward && reverse ? { forward, reverse } : null;
+});

@@ -598,6 +598,7 @@ export const makePrepareTerminalLaunch = Effect.fn(
   getThreadShell: (threadId: ThreadId) => Effect.Effect<WorktreeThread | null, LookupError>,
 ) {
   const path = yield* Path.Path;
+  const taskFolders = yield* TaskFolders.TaskFolders;
   const worktreeRestore = yield* ThreadWorktreeRestore;
   const fileSystem = yield* FileSystem.FileSystem;
   return Effect.fn("restoreMissingWorktree.prepareTerminalLaunch")(function* <
@@ -611,23 +612,38 @@ export const makePrepareTerminalLaunch = Effect.fn(
       Effect.orElseSucceed(() => null),
     );
     const worktreePath = thread?.worktreePath ?? null;
-    if (
-      thread === null ||
-      worktreePath === null ||
-      !isWithinRoot(path, path.resolve(input.cwd ?? worktreePath), worktreePath)
-    ) {
+    if (thread === null || worktreePath === null) {
       return { input, recover: TerminalCwdRecovery.defaultValue() };
     }
-    // A registered but unfinished folder exists, so the missing-cwd callback
-    // below would never run. Recheck under the restore lease before spawning.
-    if (thread.branch !== null && (yield* unfinishedCheckout(fileSystem, path, worktreePath))) {
-      yield* worktreeRestore
-        .restore(thread)
-        .pipe(
-          Effect.mapError(
-            (cause) => new TerminalCwdStatError({ cwd: input.cwd ?? worktreePath, cause }),
-          ),
-        );
+    const cwd = path.resolve(input.cwd ?? worktreePath);
+    const unavailable = (cause: unknown) => new TerminalCwdStatError({ cwd, cause });
+    const children =
+      thread.branch === null || cwd === path.resolve(worktreePath)
+        ? []
+        : yield* taskFolders.find(worktreePath).pipe(
+            Effect.map((folder) =>
+              (folder?.repositories ?? [])
+                .filter((repository) => isWithinRoot(path, cwd, repository.worktreePath))
+                .map((repository) => repository.worktreePath),
+            ),
+            Effect.mapError(unavailable),
+          );
+    if (!isWithinRoot(path, cwd, worktreePath) && !children.length) {
+      return { input, recover: TerminalCwdRecovery.defaultValue() };
+    }
+    // A registered but unfinished folder exists, so missing-cwd recovery will
+    // not fire. Check the selected task-folder checkout and its thread root.
+    if (thread.branch !== null) {
+      const unfinished = Effect.gen(function* () {
+        for (const checkout of [worktreePath, ...children]) {
+          if (yield* unfinishedCheckout(fileSystem, path, checkout)) return true;
+        }
+        return false;
+      });
+      if (yield* unfinished) {
+        yield* worktreeRestore.restore(thread).pipe(Effect.mapError(unavailable));
+        if (yield* unfinished) return yield* unavailable("Incomplete worktree checkout");
+      }
     }
     const recover = (error: TerminalCwdNotFoundError) =>
       worktreeRestore.restoreLeased(thread).pipe(

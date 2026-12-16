@@ -60,6 +60,7 @@ import {
   makePrepareTerminalLaunch,
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { layerNoTaskFolders } from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
@@ -568,7 +569,7 @@ it.layer(
           pendingSetup: Effect.map(ThreadWorktreeRestore, (restore) => restore.pendingSetup),
         }).pipe(
           Effect.provide(
-            Layer.provide(
+            Layer.provideMerge(
               layerThreadWorktreeRestore,
               Layer.mergeAll(
                 Layer.mock(ServerConfig.ServerConfig)({
@@ -644,6 +645,79 @@ it.layer(
         ).toMatchObject({ worktreePath });
         assert.equal(ptyAdapter.spawnInputs.length, 1);
         assert.isTrue(yield* fs.exists(cwd));
+      }),
+  );
+
+  it.effect.each(["open", "attach"] as const)(
+    "checks an unfinished child repository before terminal %s",
+    (method) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { manager, ptyAdapter, baseDir } = yield* createManager();
+        const worktreePath = path.join(baseDir, "worktrees", "task");
+        const child = path.join(worktreePath, "child");
+        const cwd = method === "open" ? child : path.join(child, "src");
+        const admin = path.join(baseDir, ".git", "worktrees", "child");
+        yield* fs.makeDirectory(cwd, { recursive: true });
+        yield* fs.makeDirectory(admin, { recursive: true });
+        yield* fs.writeFileString(path.join(child, ".git"), `gitdir: ${admin}\n`);
+        yield* fs.writeFileString(path.join(child, "user.txt"), "preserve");
+        const projectId = ProjectId.make("project-1");
+        const folders = Layer.mock(TaskFolders.TaskFolders)({
+          find: () =>
+            Effect.succeed({
+              root: worktreePath,
+              projectId,
+              projectRoot: baseDir,
+              anchor: baseDir,
+              projectPath: worktreePath,
+              projectIsWorktree: false,
+              repositories: [{ name: "child", worktreePath: child, repositoryPath: baseDir }],
+            }),
+          restore: () => Effect.void,
+        });
+        const prepare = yield* makePrepareTerminalLaunch(() =>
+          Effect.succeed({
+            id: ThreadId.make("thread-1"),
+            projectId,
+            worktreePath,
+            branch: "feature",
+          }),
+        ).pipe(
+          Effect.provide(
+            layerThreadWorktreeRestore.pipe(
+              Layer.provideMerge(
+                Layer.mergeAll(
+                  folders,
+                  ServerSettings.layerTest(),
+                  Layer.mock(ProjectService.ProjectService)({}),
+                  Layer.mock(GitWorkflowService.GitWorkflowService)({}),
+                ),
+              ),
+            ),
+          ),
+        );
+        const launch = prepare(openInput({ cwd, worktreePath })).pipe(
+          Effect.flatMap(({ input, recover }) =>
+            (method === "attach"
+              ? manager.attachStream(input, () => Effect.void).pipe(Effect.asVoid)
+              : manager.open(input).pipe(Effect.asVoid)
+            ).pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, recover)),
+          ),
+        );
+        const sibling = path.join(worktreePath, "sibling");
+        yield* fs.makeDirectory(sibling);
+        assert.equal(
+          (yield* prepare(openInput({ cwd: sibling, worktreePath }))).input.cwd,
+          sibling,
+        );
+        assert.equal((yield* launch.pipe(Effect.flip))._tag, "TerminalCwdStatError");
+        assert.equal(ptyAdapter.spawnInputs.length, 0);
+        assert.equal(yield* fs.readFileString(path.join(child, "user.txt")), "preserve");
+        yield* fs.writeFileString(path.join(admin, "index"), "");
+        yield* launch;
+        assert.equal(ptyAdapter.spawnInputs.length, 1);
       }),
   );
 

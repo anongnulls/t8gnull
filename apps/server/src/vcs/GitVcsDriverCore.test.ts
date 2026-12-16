@@ -1596,6 +1596,18 @@ describe("pullCurrentBranch", () => {
       ).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("rejects a CR-terminated remote without selecting the plain sibling", () =>
+    Effect.gen(function* () {
+      const { cwd, remote, remoteHead } = yield* cloneBehindRemote;
+      const inspect = (url: string) =>
+        git(cwd, ["-c", `remote.fixture.url=${url}`, "ls-remote", "--", "fixture"]).pipe(
+          Effect.provideService(PreparingThread, true),
+        );
+      yield* inspect(remote + "\r").pipe(Effect.flip);
+      assert.include(yield* inspect(remote), remoteHead);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("preserves scoped fetch refspecs and an existing URL rewrite", () =>
     Effect.gen(function* () {
       const { cwd, initialBranch, remote, remoteHead } = yield* cloneBehindRemote;
@@ -1716,6 +1728,101 @@ describe("pullCurrentBranch", () => {
       assert.equal(yield* fs.readFileString(cwd + "/asset"), "preserve");
       assert.equal(yield* git(cwd, ["status", "--porcelain"]), "");
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.each([
+    "irrelevant case",
+    "rehearsed conversion",
+    "configured conversion",
+    "rollback rehearsal",
+  ] as const)("reuses a safe checkout snapshot for %s", (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* writeTextFile(cwd, ".gitignore", ".gitattributes\n.GITATTRIBUTES\n");
+        yield* writeTextFile(cwd, "a.txt", "before");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "original"]);
+        yield* writeTextFile(cwd, "a.txt", "after");
+        yield* writeTextFile(cwd, "z.txt", "new");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "target"]);
+        const targetCommit = yield* git(cwd, ["rev-parse", "HEAD"]);
+        yield* git(cwd, ["reset", "--hard", "HEAD^"]);
+        const original = yield* git(cwd, ["rev-parse", "HEAD"]);
+        const attributes =
+          scenario === "configured conversion"
+            ? NodePath.join(cwd, ".git", "conversion-rules")
+            : NodePath.join(cwd, ".gitattributes");
+        if (scenario === "configured conversion")
+          yield* git(cwd, ["config", "core.attributesfile", attributes]);
+        if (scenario === "irrelevant case") {
+          if (!symlinksSupported) return;
+          NodeFS.symlinkSync("a.txt", NodePath.join(cwd, ".GITATTRIBUTES"));
+        } else {
+          NodeFS.writeFileSync(attributes, "unrelated filter=test\n");
+        }
+        yield* git(cwd, ["config", "filter.test.required", "true"]);
+        let publishing = false;
+        let extraTrial = false;
+        let liveMoves = 0;
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (ChildProcess.isStandardCommand(command)) {
+              const index = String(command.options.env?.GIT_INDEX_FILE ?? "");
+              if (command.args.includes("read-tree") && index.endsWith("index.lock")) {
+                liveMoves++;
+                if (scenario === "rehearsed conversion" || scenario === "configured conversion")
+                  NodeFS.writeFileSync(attributes, "z.txt filter=test\n");
+              }
+              if (
+                scenario === "rollback rehearsal" &&
+                command.args.includes("update-ref") &&
+                command.args.includes(targetCommit)
+              ) {
+                publishing = true;
+                return makeFailedHandle("cannot update branch");
+              }
+              if (
+                publishing &&
+                command.args.includes("read-tree") &&
+                !index.endsWith("index.lock")
+              ) {
+                extraTrial = true;
+                return makeFailedHandle("no space for a second trial");
+              }
+            }
+            return yield* delegate.spawn(command);
+          }),
+        );
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const refresh = driver
+          .refreshCheckedOutBranch({ cwd, targetCommit })
+          .pipe(Effect.provideService(PreparingThread, true));
+        if (scenario === "irrelevant case" && NodeFS.existsSync(attributes)) {
+          // The alias is a reachable symlink on case-insensitive filesystems.
+          yield* refresh.pipe(Effect.flip);
+          assert.equal(liveMoves, 0);
+        } else if (scenario === "rollback rehearsal") {
+          yield* refresh.pipe(Effect.flip);
+          assert.equal(NodeFS.readFileSync(NodePath.join(cwd, "a.txt"), "utf8"), "before");
+          assert.isFalse(NodeFS.existsSync(NodePath.join(cwd, "z.txt")));
+          assert.equal(yield* git(cwd, ["rev-parse", "HEAD"]), original);
+          assert.equal(yield* git(cwd, ["status", "--porcelain"]), "");
+          assert.isFalse(extraTrial);
+          assert.equal(liveMoves, 2);
+        } else {
+          assert.isTrue((yield* refresh).moved);
+          assert.equal(NodeFS.readFileSync(NodePath.join(cwd, "a.txt"), "utf8"), "after");
+          assert.equal(NodeFS.readFileSync(NodePath.join(cwd, "z.txt"), "utf8"), "new");
+          assert.equal(liveMoves, 1);
+        }
+      }),
+    ).pipe(Effect.provide(layerTest)),
   );
 
   it.effect.each(["", "nested/"])(

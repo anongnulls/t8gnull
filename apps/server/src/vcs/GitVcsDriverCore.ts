@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Digest from "effect/crypto/Digest";
@@ -60,6 +61,7 @@ import {
   checkoutKeyPattern,
   checkoutOverrides,
   checkoutSnapshot,
+  checkoutAttributes,
   threadTransport,
   pinnedRemoteSettings,
   remoteSettingsPattern,
@@ -285,6 +287,13 @@ interface GitRefsSnapshot {
   readonly hasPrimaryRemote: boolean;
   readonly worktreeStamp: string | null;
 }
+
+// Keep the checked configuration and attribute objects alive through ref
+// publication. Compensation must not need a second worktree or another trial.
+const CheckoutMove = Context.Reference<{
+  readonly scope: Scope.Scope;
+  rollback?: { readonly args: string[]; readonly env: NodeJS.ProcessEnv };
+} | null>("t3/vcs/CheckoutMove", { defaultValue: () => null });
 
 interface ExecuteGitOptions {
   stdin?: string | Uint8Array | undefined;
@@ -1564,74 +1573,76 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       subcommand === "read-tree" ||
       subcommand === "update-index"
     ) {
+      const move = yield* CheckoutMove;
+      if (move?.rollback) {
+        if (
+          subcommand !== "read-tree" ||
+          input.args.at(-2) !== move.rollback.args.at(-2) ||
+          input.args.at(-1) !== move.rollback.args.at(-1)
+        )
+          return yield* unsafe();
+        Object.assign(env, move.rollback.env);
+        return move.rollback.args;
+      }
       const snapshot = yield* checkoutSnapshot(fileSystem, path, input, probe).pipe(
+        Effect.provideService(Scope.Scope, move?.scope ?? (yield* Effect.scope)),
         Effect.mapError(unsafe),
       );
       if (!snapshot) return yield* unsafe();
       if (subcommand === "read-tree" && input.args[index + 1] === "-m") {
-        // A two-tree update only converts changed entries. Seed the private index
-        // without checking out the old files, then rehearse that same update.
-        const staging = path.join(snapshot.env.GIT_DIR, "trial");
+        const from = input.args.at(-2)!;
+        const to = input.args.at(-1)!;
+        const directory = snapshot.env.GIT_DIR;
+        const staging = path.join(directory, "trial");
+        const objects = path.join(directory, "objects");
         yield* fileSystem.makeDirectory(staging).pipe(Effect.mapError(unsafe));
-        const trialEnv = {
+        yield* fileSystem.makeDirectory(objects).pipe(Effect.mapError(unsafe));
+        const fixedEnv = {
           ...snapshot.env,
-          GIT_WORK_TREE: staging,
-          GIT_INDEX_FILE: path.join(snapshot.env.GIT_DIR, "trial-index"),
+          ...privateObjectDirectoryEnv(objects, snapshot.env.GIT_OBJECT_DIRECTORY, ""),
+          GIT_ATTR_NOSYSTEM: "1",
         };
-        const seeded = yield* probe(
-          [...snapshot.settings, "read-tree", input.args.at(-2)!],
-          trialEnv,
-        );
+        const trialEnv = {
+          ...fixedEnv,
+          GIT_WORK_TREE: staging,
+          GIT_INDEX_FILE: path.join(directory, "trial-index"),
+        };
+        const seeded = yield* probe([...snapshot.settings, "read-tree", from], trialEnv);
         if (seeded.exitCode !== 0) return yield* unsafe();
-        // The index supplies tracked attributes. Git also reads untracked
-        // .gitattributes even when the file or a parent directory is ignored.
-        const local = yield* probe(
-          [
-            ...snapshot.settings,
-            "ls-files",
-            "-z",
-            "--others",
-            "--",
-            ":(glob,icase)**/.gitattributes",
-          ],
-          { ...trialEnv, GIT_WORK_TREE: input.cwd },
-        );
-        const attributes = local.stdout.split("\0");
-        if (local.exitCode !== 0 || local.stdoutTruncated || attributes.pop() !== "")
-          return yield* unsafe();
-        const root = yield* fileSystem.realPath(input.cwd).pipe(Effect.mapError(unsafe));
-        for (const file of attributes) {
-          if (
-            file.includes("\uFFFD") ||
-            path.isAbsolute(file) ||
-            file.split(/[\\/]/).some((part) => !part || part === "." || part === "..") ||
-            path.basename(file).toLowerCase() !== ".gitattributes"
-          )
-            return yield* unsafe();
-          const source = path.join(input.cwd, file);
-          const target = path.join(staging, file);
-          const info = yield* fileSystem.stat(source).pipe(Effect.mapError(unsafe));
-          const real = yield* fileSystem.realPath(source).pipe(Effect.mapError(unsafe));
-          if (info.type !== "File" || real !== path.join(root, file)) return yield* unsafe();
-          yield* fileSystem
-            .makeDirectory(path.dirname(target), { recursive: true })
-            .pipe(Effect.mapError(unsafe));
-          yield* fileSystem.copyFile(source, target).pipe(Effect.mapError(unsafe));
-        }
-        const trial = yield* probe([...snapshot.settings, ...input.args], trialEnv);
+        const attributes = yield* checkoutAttributes(
+          fileSystem,
+          path,
+          probe,
+          snapshot.settings,
+          {
+            ...trialEnv,
+            GIT_WORK_TREE: input.cwd,
+          },
+          from,
+          to,
+        ).pipe(Effect.mapError(unsafe));
+        if (!attributes) return yield* unsafe();
+        const args = (source: string, a: string, b: string) => [
+          ...snapshot.settings,
+          `--attr-source=${source}`,
+          ...input.args.slice(0, -2),
+          a,
+          b,
+        ];
+        const forward = args(attributes.forward, from, to);
+        const reverse = args(attributes.reverse, to, from);
+        const trial = yield* probe(forward, trialEnv);
         if (trial.exitCode !== 0) return yield* unsafe();
         // Removing a filtered file may succeed without conversion. Publishing
         // the branch can still fail, so rehearse its restoration before mutation.
-        const reverse = yield* probe(
-          [
-            ...snapshot.settings,
-            ...input.args.slice(0, -2),
-            input.args.at(-1)!,
-            input.args.at(-2)!,
-          ],
-          trialEnv,
-        );
-        if (reverse.exitCode !== 0) return yield* unsafe();
+        const rollback = yield* probe(reverse, trialEnv);
+        if (rollback.exitCode !== 0) return yield* unsafe();
+        // Keep the private Git metadata, but free the trial files before updating the checkout.
+        yield* fileSystem.remove(staging, { recursive: true }).pipe(Effect.mapError(unsafe));
+        yield* fileSystem.remove(trialEnv.GIT_INDEX_FILE).pipe(Effect.mapError(unsafe));
+        if (move) move.rollback = { args: [...checkoutConfig, ...reverse], env: fixedEnv };
+        Object.assign(env, fixedEnv);
+        return [...checkoutConfig, ...forward];
       }
       Object.assign(env, snapshot.env);
       return [...checkoutConfig, ...snapshot.settings, ...input.args];
@@ -1663,7 +1674,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         remote,
       ]);
       if (resolved.exitCode !== 0 || resolved.stdoutTruncated) return yield* unsafe();
-      const url = resolved.stdout.replace(/\r?\n$/, "");
+      // ls-remote adds one LF. A preceding CR belongs to the URL and is invalid.
+      const url = resolved.stdout.replace(/\n$/, "");
       const denials = threadTransport(url, inherited);
       if (!denials) return yield* unsafe();
       const settings = yield* probe([
@@ -9438,6 +9450,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           return { headCommit: lockedHead, moved: false, onTarget: false };
         }
 
+        const move = { scope: yield* Effect.scope };
         const lockedIndex = { GIT_INDEX_FILE: lockPath };
         const retainPrevious = executeGit(
           "GitVcsDriver.refreshCheckedOutBranch.keepPrevious",
@@ -9460,7 +9473,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               timeoutMs: null,
               fallbackErrorDetail: "git failed to move the checkout onto the pull request head",
             },
-          );
+          ).pipe(Effect.provideService(CheckoutMove, move));
         // Uninterruptible so a cancelled refresh cannot leave the files, branch and index apart.
         yield* Effect.uninterruptible(
           Effect.gen(function* () {
@@ -9504,6 +9517,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         );
         return { headCommit: input.targetCommit, moved: true, onTarget: true };
       }).pipe(
+        Effect.scoped,
         Effect.ensuring(
           Effect.sync(() => {
             if (lockHeld) NodeFS.rmSync(lockPath, { force: true });
