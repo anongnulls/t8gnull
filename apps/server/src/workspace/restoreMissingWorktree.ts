@@ -1,4 +1,5 @@
 import {
+  GitCommandError,
   ThreadId,
   TerminalCwdStatError,
   type OrchestrationV2LinkOrigin,
@@ -154,6 +155,28 @@ const checkoutIdentity = Effect.fn("restoreMissingWorktree.checkoutIdentity")(fu
   return { key: registration.join("\0"), ready };
 });
 
+const pendingSubmodulesMark = Effect.fnUntraced(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  worktreePath: string,
+) {
+  const adminDir = yield* linkedAdminDir(fs, path, worktreePath);
+  return adminDir === null ? null : path.join(adminDir, PENDING_SUBMODULES_MARK);
+});
+
+// A manual handoff preserves the submodule reminder but cannot queue setup.
+const retirePendingSubmodules = Effect.fnUntraced(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  worktreePath: string,
+  mark: string,
+) {
+  yield* Effect.logWarning("Review and initialize submodules manually after worktree recovery.", {
+    worktreePath,
+  });
+  yield* fs.rename(mark, path.join(path.dirname(mark), "t3-submodules-manual"));
+});
+
 export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree")(function* (
   markSetupPending: ThreadWorktreeRestore["Service"]["markSetupPending"],
 ) {
@@ -225,37 +248,25 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   // The next restore hands it over as recreated instead of skipping it as present.
   const checkoutsAwaitingSetup = new Map<string, string>();
 
-  const pendingSubmodulesMark = Effect.fn("restoreMissingWorktree.pendingSubmodulesMark")(
-    function* (worktreePath: string) {
-      const adminDir = yield* linkedAdminDir(fileSystem, path, worktreePath);
-      return adminDir === null ? null : path.join(adminDir, PENDING_SUBMODULES_MARK);
-    },
-  );
   const recordPendingSubmodules = Effect.fn("restoreMissingWorktree.recordPendingSubmodules")(
     function* (worktreePath: string) {
-      const mark = yield* pendingSubmodulesMark(worktreePath);
-      if (mark !== null) yield* fileSystem.writeFileString(mark, "");
+      const mark = yield* pendingSubmodulesMark(fileSystem, path, worktreePath);
+      if (mark !== null) {
+        const { key } = yield* checkoutIdentity(fileSystem, path, worktreePath);
+        yield* fileSystem.writeFileString(mark, key, { flag: "wx" });
+      }
       return mark;
     },
   );
   const findPendingSubmodules = Effect.fn("restoreMissingWorktree.findPendingSubmodules")(
     function* (worktreePath: string) {
-      const mark = yield* pendingSubmodulesMark(worktreePath);
+      const mark = yield* pendingSubmodulesMark(fileSystem, path, worktreePath);
       return mark !== null && (yield* fileSystem.exists(mark)) ? mark : null;
     },
     Effect.orElseSucceed(() => null),
   );
-  // Initializing nested repositories requires a separate trust decision. Keep a
-  // durable manual handoff without scheduling setup again on every provider turn.
-  const deferSubmodules = Effect.fn("restoreMissingWorktree.deferSubmodules")(function* (
-    worktreePath: string,
-    mark: string,
-  ) {
-    yield* Effect.logWarning("Review and initialize submodules manually after worktree recovery.", {
-      worktreePath,
-    });
-    yield* fileSystem.rename(mark, path.join(path.dirname(mark), "t3-submodules-manual"));
-  });
+  const deferSubmodules = (worktreePath: string, mark: string) =>
+    retirePendingSubmodules(fileSystem, path, worktreePath, mark);
 
   const resolveRecreateBase = Effect.fn("restoreMissingWorktree.resolveRecreateBase")(function* (
     cwd: string,
@@ -334,7 +345,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   });
   const recreateMissingWorktree = Effect.fn("restoreMissingWorktree.recreate")(function* (
     input: Parameters<typeof addCheckout>[0],
-    onRegistrationVerified?: (worktreePath: string) => Effect.Effect<void>,
+    onRegistrationVerified?: GitVcsDriver.CreateWorktreeProgress["onRegistrationVerified"],
     recordSetup = false,
   ) {
     const resumeRegistration = onRegistrationVerified !== undefined;
@@ -389,11 +400,17 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
     let handoffError: WorktreeSetupHandoffError | undefined;
     const resumed = yield* recreateMissingWorktree(input, (checkout) =>
       markSetupPending(setupPath, { checkout, key: registration.key, roots }).pipe(
-        Effect.catch((error) =>
-          Effect.sync(() => {
-            handoffError = error;
-          }),
-        ),
+        Effect.mapError((error) => {
+          // Leave the registration incomplete when there is no durable handoff.
+          handoffError = error;
+          return new GitCommandError({
+            operation: "GitVcsDriver.createWorktree.resume",
+            cwd: worktreePath,
+            command: "git checkout",
+            detail: "Unable to record setup before checkout.",
+            cause: error,
+          });
+        }),
       ),
     ).pipe(Effect.result);
     if (handoffError) return yield* handoffError;
@@ -520,11 +537,21 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
         // The verification callback already recorded setup for this registration.
         return;
       } else if (pending) {
-        // Preserve the setup handoff if the server stops during the marker transition.
-        yield* markSetupPending(worktreePath);
-        yield* deferSubmodules(worktreePath, pending).pipe(
-          Effect.mapError((cause) => new WorktreeRecreateError({ worktreePath, branch, cause })),
+        // A claimed checkout can outlive a failed server-state write. Only that
+        // registration may retry, even if the admin name and path are reused.
+        const failed = (cause: unknown) =>
+          new WorktreeRecreateError({ worktreePath, branch, cause });
+        const original = yield* fileSystem.readFileString(pending).pipe(Effect.mapError(failed));
+        const current = yield* checkoutIdentity(fileSystem, path, worktreePath).pipe(
+          Effect.mapError(failed),
         );
+        checkoutsAwaitingSetup.delete(worktreePath);
+        if (original !== current.key) {
+          yield* deferSubmodules(worktreePath, pending).pipe(Effect.mapError(failed));
+          return;
+        }
+        yield* markSetupPending(worktreePath, { checkout: worktreePath, key: original, roots: [] });
+        yield* deferSubmodules(worktreePath, pending).pipe(Effect.mapError(failed));
       } else if (!setupOwed) {
         yield* Effect.logWarning("recreating missing worktree", {
           threadId: thread.id,
@@ -539,17 +566,19 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
               true,
             ),
           ),
-          Effect.tapError(() =>
-            fileSystem.exists(path.join(worktreePath, ".git")).pipe(
-              Effect.flatMap((checkedOut) =>
-                checkedOut
-                  ? checkoutIdentity(fileSystem, path, worktreePath).pipe(
-                      Effect.map(({ key }) => checkoutsAwaitingSetup.set(worktreePath, key)),
-                    )
-                  : Effect.void,
-              ),
-              Effect.ignore,
-            ),
+          Effect.tapError((cause) =>
+            cause._tag === "WorktreeSetupHandoffError"
+              ? Effect.void
+              : fileSystem.exists(path.join(worktreePath, ".git")).pipe(
+                  Effect.flatMap((checkedOut) =>
+                    checkedOut
+                      ? checkoutIdentity(fileSystem, path, worktreePath).pipe(
+                          Effect.map(({ key }) => checkoutsAwaitingSetup.set(worktreePath, key)),
+                        )
+                      : Effect.void,
+                  ),
+                  Effect.ignore,
+                ),
           ),
           Effect.mapError((cause) =>
             cause._tag === "WorktreeRecreateNoBaseError" ||
@@ -559,9 +588,9 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
           ),
         );
       } else {
+        checkoutsAwaitingSetup.delete(worktreePath);
         yield* markSetupPending(worktreePath);
       }
-      checkoutsAwaitingSetup.delete(worktreePath);
       return { project, worktreePath };
     },
     Effect.provideService(PreparingThread, true),
@@ -630,8 +659,14 @@ export const layerThreadWorktreeRestore = Layer.effect(
         : new WorktreeSetupHandoffError({ worktreePath, cause });
     const requireBound = Effect.fnUntraced(function* (worktreePath: string) {
       const marker = yield* unboundMarker(worktreePath);
-      if (yield* fileSystem.exists(marker))
+      if (yield* fileSystem.exists(marker)) {
+        // Once the operator is asked to complete setup, deleting this one
+        // marker must be sufficient. Also reconcile crashes between writes.
+        const pending = yield* pendingSubmodulesMark(fileSystem, path, worktreePath);
+        if (pending !== null && (yield* fileSystem.exists(pending)))
+          yield* retirePendingSubmodules(fileSystem, path, worktreePath, pending);
         return yield* new WorktreeSetupHandoffError({ worktreePath, marker });
+      }
       return marker;
     });
     const registration = Effect.fnUntraced(function* (root: string) {
@@ -659,7 +694,11 @@ export const layerThreadWorktreeRestore = Layer.effect(
         yield* fileSystem.rename(barrier, marker);
       },
       (effect, worktreePath) =>
-        effect.pipe(Effect.mapError(failHandoff(worktreePath)), Effect.uninterruptible),
+        effect.pipe(
+          Effect.tapError(() => requireBound(worktreePath)),
+          Effect.mapError(failHandoff(worktreePath)),
+          Effect.uninterruptible,
+        ),
     );
     const setupMarker = Effect.fn("ThreadWorktreeRestore.setupMarker")(
       function* (worktreePath: string) {

@@ -423,6 +423,10 @@ effectIt.effect.each([
   "changed branch",
   "setup handoff",
   "failed identity",
+  "failed resume handoff",
+  "failed rename",
+  "no server marker",
+  "replacement after write failure",
 ] as const)("persists verified recovery across restart: %s", (scenario) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -448,11 +452,25 @@ effectIt.effect.each([
     const repositories = [repo("child")];
     let failLookup = false;
     let failIdentity = false;
+    let failServer = false;
+    const failure = (method: string) =>
+      Effect.fail(
+        PlatformError.systemError({ _tag: "PermissionDenied", module: "FileSystem", method }),
+      );
     const restoreLayer = layerThreadWorktreeRestore.pipe(
       Layer.provide(
         Layer.mergeAll(
           Layer.succeed(FileSystem.FileSystem, {
             ...fs,
+            makeDirectory: (target, options) =>
+              failServer && target === path.join(base, "pending-worktree-setup")
+                ? failure("makeDirectory")
+                : fs.makeDirectory(target, options),
+            rename: (from, to) =>
+              scenario === "failed rename" &&
+              from.startsWith(path.join(base, "pending-worktree-setup"))
+                ? failure("rename")
+                : fs.rename(from, to),
             stat: (target) =>
               failIdentity && target === worktreePath
                 ? Effect.fail(
@@ -501,6 +519,10 @@ effectIt.effect.each([
                 if (options?.resumeRegistration) {
                   if (scenario !== "wrong branch")
                     yield* options.progress?.onRegistrationVerified?.(child) ?? Effect.void;
+                  if (scenario === "failed resume handoff") {
+                    yield* fs.writeFileString(path.join(admin, "index"), "").pipe(Effect.orDie);
+                    return {} as never;
+                  }
                   return yield* new GitCommandError({
                     operation: "resume",
                     command: "checkout",
@@ -509,6 +531,17 @@ effectIt.effect.each([
                   });
                 }
                 yield* fs.makeDirectory(worktreePath, { recursive: true }).pipe(Effect.orDie);
+                yield* fs.makeDirectory(admin, { recursive: true }).pipe(Effect.orDie);
+                yield* fs
+                  .writeFileString(path.join(worktreePath, ".git"), "gitdir: " + admin + "\n")
+                  .pipe(Effect.orDie);
+                yield* fs
+                  .writeFileString(path.join(admin, "HEAD"), "ref: refs/heads/feature\n")
+                  .pipe(Effect.orDie);
+                yield* fs.writeFileString(path.join(admin, "index"), "").pipe(Effect.orDie);
+                yield* options?.progress?.onWorktreeClaimed?.(worktreePath) ?? Effect.void;
+                failServer =
+                  scenario === "no server marker" || scenario === "replacement after write failure";
                 failLookup = scenario === "setup handoff";
                 failIdentity = scenario === "failed identity";
                 return {} as never;
@@ -519,16 +552,57 @@ effectIt.effect.each([
     );
     const rebuild = () => ThreadWorktreeRestore.pipe(Effect.provide(restoreLayer));
     const first = yield* rebuild();
-    if (scenario === "setup handoff" || scenario === "failed identity") {
+    if (
+      scenario === "setup handoff" ||
+      scenario === "failed identity" ||
+      scenario === "failed rename" ||
+      scenario === "no server marker" ||
+      scenario === "replacement after write failure"
+    ) {
       const outcome = yield* first.restore(thread).pipe(Effect.result);
       failLookup = false;
       failIdentity = false;
+      failServer = false;
       const restarted = yield* rebuild();
-      if (scenario === "failed identity") {
+      if (scenario === "failed identity" || scenario === "failed rename") {
         expect(outcome._tag).toBe("Failure");
-        expect((yield* restarted.pendingSetup(thread).pipe(Effect.flip)).message).toContain(
-          "manually",
-        );
+        const pending = path.join(admin, "t3-submodules-pending");
+        // A crash between the two marker writes can leave both on disk.
+        if (scenario === "failed rename") yield* fs.writeFileString(pending, "");
+        const error = yield* restarted.pendingSetup(thread).pipe(Effect.flip);
+        expect(error.message).toContain("manually");
+        expect(yield* fs.exists(pending)).toBe(false);
+        yield* fs.remove(error.marker!);
+        let setupCount = 0;
+        for (const service of [first, restarted, yield* rebuild()]) {
+          yield* service.restore(thread);
+          expect(yield* service.pendingSetup(thread)).toBeUndefined();
+          yield* service.runSetupOnce(
+            worktreePath,
+            Effect.sync(() => setupCount++),
+          );
+        }
+        expect(setupCount).toBe(0);
+        return;
+      }
+      if (scenario === "no server marker" || scenario === "replacement after write failure") {
+        expect(outcome._tag).toBe("Failure");
+        const pending = path.join(admin, "t3-submodules-pending");
+        expect(yield* fs.exists(pending)).toBe(true);
+        if (scenario === "replacement after write failure") {
+          yield* fs.rename(worktreePath, worktreePath + ".old");
+          yield* fs.makeDirectory(worktreePath);
+          yield* fs.writeFileString(path.join(worktreePath, ".git"), "gitdir: " + admin + "\n");
+          yield* restarted.restore(thread);
+          expect(yield* restarted.pendingSetup(thread)).toBeUndefined();
+          return;
+        }
+        yield* restarted.restore(thread);
+        expect(yield* restarted.pendingSetup(thread)).toMatchObject({ worktreePath });
+        yield* restarted.setupDone(worktreePath);
+        const again = yield* rebuild();
+        yield* again.restore(thread);
+        expect(yield* again.pendingSetup(thread)).toBeUndefined();
         return;
       }
       expect(yield* restarted.pendingSetup(thread)).toMatchObject({ worktreePath });
@@ -561,6 +635,16 @@ effectIt.effect.each([
     const branch = (value: string) =>
       fs.writeFileString(path.join(admin, "HEAD"), `ref: refs/heads/${value}\n`);
     yield* branch(scenario === "wrong branch" ? "other" : "feature");
+    if (scenario === "failed resume handoff") {
+      failServer = true;
+      yield* first.restore(thread).pipe(Effect.flip);
+      expect(yield* fs.exists(path.join(admin, "index"))).toBe(false);
+      failServer = false;
+      const restarted = yield* rebuild();
+      yield* restarted.restore(thread);
+      expect(yield* restarted.pendingSetup(thread)).toMatchObject({ worktreePath });
+      return;
+    }
     yield* first.restore(thread).pipe(Effect.flip);
     yield* fs.writeFileString(path.join(admin, "index"), "");
     if (scenario === "changed branch") yield* branch("other");
@@ -674,11 +758,11 @@ effectIt.effect(
       yield* resumed.setupDone(worktreePath);
       registration = 1n;
       expect(yield* resumed.pendingSetup(thread)).toBeUndefined();
+      // An old, unbound submodule reminder cannot authorize another setup.
       files.add(admin + "/t3-submodules-pending");
       yield* resumed.restore(thread);
       expect(files.has(admin + "/t3-submodules-manual")).toBe(true);
-      expect(yield* resumed.pendingSetup(thread)).toMatchObject({ worktreePath });
-      yield* resumed.setupDone(worktreePath);
+      expect(yield* resumed.pendingSetup(thread)).toBeUndefined();
       yield* resumed.restore(thread);
       expect(yield* resumed.pendingSetup(thread)).toBeUndefined();
     }),
