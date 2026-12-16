@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  GitCommandError,
   type ManagedPolicyDocument,
   type ProjectTrackedFolder,
   T3_PROJECT_FILE_NAME,
@@ -19,6 +20,7 @@ import type * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { PreparingThread } from "../vcs/threadCheckout.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import {
@@ -800,6 +802,71 @@ it.live("gives every repository one branch name when one of them already has it"
       );
     }),
   ),
+);
+
+it.live("keeps a concurrent branch when the project start cannot be resolved", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { run, repository } = yield* fixture;
+      const project = yield* repository("shop");
+      state.workspaceRoot = project;
+      state.trackedFolders = tracked(yield* repository("api"));
+      const taskFolders = yield* TaskFolders.TaskFolders;
+      const plan = yield* taskFolders.plan({ projectId });
+      assert.isNotNull(plan);
+      yield* taskFolders
+        .create({
+          plan: plan!,
+          branch: "feature",
+          projectStart: { refName: "missing", baseRefName: "missing" },
+          startFromOrigin: false,
+          projectCommands: "permitted",
+          onClaimed: () => run(project, "branch", "feature").pipe(Effect.orDie, Effect.asVoid),
+        })
+        .pipe(Effect.provideService(PreparingThread, true), Effect.flip);
+      assert.equal(
+        yield* run(project, "rev-parse", "feature"),
+        yield* run(project, "rev-parse", "main"),
+      );
+    }),
+  ),
+);
+
+it.live.each(["project", "tracked"] as const)(
+  "keeps the moved %s branch when checkout verification fails",
+  (target) =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { run, repository, worktreeCount } = yield* fixture;
+        const project = yield* repository("shop");
+        const api = yield* repository("api");
+        state.workspaceRoot = project;
+        state.trackedFolders = tracked(api);
+        const changed = target === "project" ? project : api;
+        let advanced = "";
+        state.afterCheckout = (cwd, worktreePath) =>
+          cwd === changed
+            ? Effect.gen(function* () {
+                yield* run(worktreePath, "commit", "--allow-empty", "-m", "concurrent change");
+                advanced = yield* run(worktreePath, "rev-parse", "HEAD");
+                return yield* new GitCommandError({
+                  operation: "GitVcsDriver.createWorktree.lockHead",
+                  cwd,
+                  command: "git checkout",
+                  detail: "The branch moved before checkout.",
+                });
+              })
+            : Effect.void;
+
+        yield* create("feature").pipe(Effect.flip);
+        assert.isNotEmpty(advanced);
+        assert.equal(yield* run(changed, "rev-parse", "feature"), advanced);
+        assert.equal(yield* worktreeCount(project), 1);
+        assert.equal(yield* worktreeCount(api), 1);
+        if (target === "tracked")
+          assert.equal(yield* run(project, "branch", "--format=%(refname:short)"), "main");
+      }),
+    ),
 );
 
 it.live("removes what it created when one repository fails", () =>

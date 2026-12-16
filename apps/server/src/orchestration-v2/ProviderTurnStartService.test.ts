@@ -337,7 +337,19 @@ const registrationStat = (ino = 1n) =>
   });
 
 const restoreLeaseExists = vi.fn(() => Effect.succeed(false));
-const restoreLeaseCreateWorktree = vi.fn(() => Effect.succeed({} as never));
+const restoreLeaseCreateWorktree = vi.fn<
+  GitWorkflow.GitWorkflowService["Service"]["createWorktree"]
+>((input, options) =>
+  Effect.gen(function* () {
+    const checkout = input.path!;
+    const admin = checkout + ".admin";
+    restoreLeaseFiles.set(checkout + "/.git", "gitdir: " + admin + "\n");
+    restoreLeaseFiles.set(admin + "/HEAD", "ref: refs/heads/feature/restore\n");
+    restoreLeaseFiles.set(admin + "/index", "");
+    yield* options?.progress?.onWorktreeClaimed?.(checkout) ?? Effect.void;
+    return {} as never;
+  }),
+);
 const restoreLeaseFiles = new Map<string, string>();
 // Each build is a server start over the same disk.
 const layerRestoreLeaseTest = () =>
@@ -424,6 +436,11 @@ effectIt.effect.each([
   "changed task branch",
   "removed task member",
   "replacement during handoff",
+  "missing claim identity",
+  "missing claim and server",
+  "pruned at restore",
+  "legacy Git marker",
+  "legacy Git marker unavailable",
   "both markers fail",
   "replacement after both fail",
   "renamed after both fail",
@@ -458,6 +475,7 @@ effectIt.effect.each([
       scenario === "replacement after both fail" ||
       scenario === "renamed after both fail";
     const task =
+      scenario === "pruned at restore" ||
       scenario === "changed task branch" ||
       scenario === "removed task member" ||
       scenario === "verified recovery" ||
@@ -470,7 +488,8 @@ effectIt.effect.each([
       worktreePath: path.join(worktreePath, name),
       repositoryPath: path.join(base, name),
     });
-    const repositories = [repo("child")];
+    let repositories = [repo("child")];
+    if (scenario === "pruned at restore") repositories.push(repo("ignored"));
     let failLookup = false;
     let failIdentity = false;
     let failServer = false;
@@ -537,7 +556,10 @@ effectIt.effect.each([
                         }
                       : null,
                   ),
-            restore: () => Effect.void,
+            restore: () =>
+              Effect.sync(() => {
+                if (scenario === "pruned at restore") repositories = [repo("child")];
+              }),
           }),
           Layer.mock(ProjectService.ProjectService)({
             getById: () => Effect.succeedSome({ workspaceRoot: base } as never),
@@ -570,8 +592,10 @@ effectIt.effect.each([
                   .writeFileString(path.join(admin, "HEAD"), "ref: refs/heads/feature\n")
                   .pipe(Effect.orDie);
                 yield* fs.writeFileString(path.join(admin, "index"), "").pipe(Effect.orDie);
+                failIdentity =
+                  scenario === "missing claim identity" || scenario === "missing claim and server";
                 yield* options?.progress?.onWorktreeClaimed?.(worktreePath) ?? Effect.void;
-                if (scenario === "replacement during handoff") {
+                if (scenario === "replacement during handoff" || failIdentity) {
                   yield* fs.rename(worktreePath, worktreePath + ".old").pipe(Effect.orDie);
                   yield* fs.makeDirectory(worktreePath).pipe(Effect.orDie);
                   yield* fs
@@ -579,6 +603,7 @@ effectIt.effect.each([
                     .pipe(Effect.orDie);
                 }
                 failServer =
+                  scenario === "missing claim and server" ||
                   bothFail ||
                   scenario === "renamed after server failure" ||
                   scenario === "no server marker" ||
@@ -593,9 +618,18 @@ effectIt.effect.each([
     );
     const rebuild = () => ThreadWorktreeRestore.pipe(Effect.provide(restoreLayer));
     const first = yield* rebuild();
-    if (scenario === "replacement during handoff") {
+    if (
+      scenario === "replacement during handoff" ||
+      scenario === "missing claim identity" ||
+      scenario === "missing claim and server"
+    ) {
       const result = yield* first.restore(thread).pipe(Effect.result);
       expect(result._tag).toBe("Failure");
+      if (failServer) {
+        expect((yield* first.pendingSetup(thread).pipe(Effect.flip)).marker).toBeUndefined();
+        failServer = false;
+        expect((yield* first.pendingSetup(thread).pipe(Effect.flip)).marker).toBeDefined();
+      }
       const restarted = yield* rebuild();
       const manual = yield* restarted.pendingSetup(thread).pipe(Effect.flip);
       expect(manual.message).toContain("manually");
@@ -686,8 +720,9 @@ effectIt.effect.each([
           yield* fs.rename(worktreePath, worktreePath + ".old");
           yield* fs.makeDirectory(worktreePath);
           yield* fs.writeFileString(path.join(worktreePath, ".git"), "gitdir: " + admin + "\n");
-          yield* restarted.restore(thread);
-          expect(yield* restarted.pendingSetup(thread)).toBeUndefined();
+          const manual = yield* restarted.restore(thread).pipe(Effect.flip);
+          expect(manual.message).toContain("manually");
+          expect((yield* restarted.pendingSetup(thread).pipe(Effect.flip)).marker).toBeDefined();
           return;
         }
         yield* restarted.restore(thread);
@@ -728,6 +763,31 @@ effectIt.effect.each([
     const branch = (value: string) =>
       fs.writeFileString(path.join(admin, "HEAD"), `ref: refs/heads/${value}\n`);
     yield* branch(scenario === "wrong branch" ? "other" : "feature");
+    if (scenario === "legacy Git marker" || scenario === "legacy Git marker unavailable") {
+      const pending = path.join(admin, "t3-submodules-pending");
+      yield* fs.writeFileString(path.join(admin, "index"), "");
+      yield* fs.writeFileString(pending, "");
+      if (scenario === "legacy Git marker unavailable") {
+        failServer = true;
+        const error = yield* first.restore(thread).pipe(Effect.flip);
+        expect(error.message).toContain("retry");
+        expect(yield* fs.exists(pending)).toBe(true);
+        failServer = false;
+      }
+      const restarted = yield* rebuild();
+      const outcome = yield* restarted.restore(thread).pipe(Effect.flip);
+      expect(outcome.message).toContain("manually");
+      expect(yield* fs.exists(pending)).toBe(false);
+      const manual = yield* (yield* rebuild()).pendingSetup(thread).pipe(Effect.flip);
+      expect(manual.marker).toBeDefined();
+      yield* fs.remove(manual.marker!);
+      yield* restarted.restore(thread);
+      expect(yield* restarted.pendingSetup(thread)).toBeUndefined();
+      return;
+    }
+    if (scenario === "pruned at restore") {
+      yield* fs.makeDirectory(path.join(repo("ignored").worktreePath, ".git"), { recursive: true });
+    }
     if (
       scenario === "retry partial" ||
       scenario === "retry task partial" ||
@@ -773,7 +833,7 @@ effectIt.effect.each([
           worktreePath,
           Effect.gen(function* () {
             yield* fs.writeFileString(barrier, "");
-            const error = yield* first.markSetupPending(worktreePath).pipe(Effect.flip);
+            const error = yield* first.markSetupPending(worktreePath, null).pipe(Effect.flip);
             expect(error.marker).toBeUndefined();
             expect(error.message).not.toContain("manually");
             expect(yield* fs.exists(automatic)).toBe(true);
@@ -934,7 +994,9 @@ effectIt.effect(
         worktreePath,
         Effect.gen(function* () {
           registration = 2n;
-          yield* resumed.markSetupPending(worktreePath);
+          files.delete(admin + "/index");
+          yield* resumed.restore(thread).pipe(Effect.flip);
+          files.add(admin + "/index");
           yield* resumed.setupDone(worktreePath);
         }),
       );
@@ -944,15 +1006,17 @@ effectIt.effect(
       expect(yield* resumed.pendingSetup(thread)).toBeUndefined();
       // An old, unbound submodule reminder cannot authorize another setup.
       files.add(admin + "/t3-submodules-pending");
-      yield* resumed.restore(thread);
+      const legacy = yield* resumed.restore(thread).pipe(Effect.flip);
+      expect(legacy.message).toContain("manually");
       expect(files.has(admin + "/t3-submodules-manual")).toBe(true);
-      expect(yield* resumed.pendingSetup(thread)).toBeUndefined();
+      const blocker = yield* resumed.pendingSetup(thread).pipe(Effect.flip);
+      files.delete(blocker.marker!);
       yield* resumed.restore(thread);
       expect(yield* resumed.pendingSetup(thread)).toBeUndefined();
     }),
 );
 
-effectIt.effect("hands a checkout left by a failed recreate to the next restore for setup", () => {
+effectIt.effect("requires manual review after a failed recreate without a claim", () => {
   const worktreePath = `${managedWorktreesDir}/project/feature-restore`;
   let checkedOut = false;
   const pendingSetupMarkers = new Map<string, string>();
@@ -968,7 +1032,7 @@ effectIt.effect("hands a checkout left by a failed recreate to the next restore 
     );
   });
   return Effect.gen(function* () {
-    const { restore, pendingSetup, setupDone } = yield* ThreadWorktreeRestore;
+    const { restore, pendingSetup } = yield* ThreadWorktreeRestore;
     const projectId = ProjectId.make("project_failed_hook_restore");
     const retry = {
       id: ThreadId.make("thread_failed_hook_restore"),
@@ -978,12 +1042,11 @@ effectIt.effect("hands a checkout left by a failed recreate to the next restore 
     };
     const failed = yield* restore(retry).pipe(Effect.flip);
     expect(failed._tag).toBe("WorktreeRecreateError");
-    expect(yield* pendingSetup({ projectId, worktreePath })).toBeUndefined();
-    // The kept checkout is reused, never removed or created again.
-    yield* restore(retry);
+    // A failed checkout never supplied a claim. Only the operator can verify it.
+    const manual = yield* pendingSetup({ projectId, worktreePath }).pipe(Effect.flip);
+    expect(manual.marker).toBeDefined();
+    pendingSetupMarkers.delete(manual.marker!);
     expect(createWorktree).toHaveBeenCalledTimes(1);
-    expect(yield* pendingSetup({ projectId, worktreePath })).toMatchObject({ worktreePath });
-    yield* setupDone(worktreePath);
     yield* restore(retry);
     expect(yield* pendingSetup({ projectId, worktreePath })).toBeUndefined();
   }).pipe(
@@ -1028,7 +1091,9 @@ effectIt.effect("hands a checkout left by a failed recreate to the next restore 
             }),
             Layer.mock(ProjectService.ProjectService)({
               getById: () =>
-                Effect.succeedSome({ workspaceRoot: "/tmp/provider-turn-start-project" } as never),
+                Effect.succeedSome({
+                  workspaceRoot: "/tmp/provider-turn-start-project",
+                } as never),
             }),
           ),
         ),
@@ -2509,6 +2574,24 @@ effectIt.effect("leaves a managed worktree folder without .git that holds user f
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+const mockClaimedCheckout =
+  (
+    fileSystem: FileSystem.FileSystem,
+    path: Path.Path,
+    worktreePath: string,
+  ): GitWorkflow.GitWorkflowService["Service"]["createWorktree"] =>
+  (_input, options) =>
+    Effect.gen(function* () {
+      const admin = worktreePath + ".admin";
+      yield* fileSystem.makeDirectory(worktreePath, { recursive: true });
+      yield* fileSystem.makeDirectory(admin);
+      yield* fileSystem.writeFileString(path.join(worktreePath, ".git"), "gitdir: " + admin + "\n");
+      yield* fileSystem.writeFileString(path.join(admin, "HEAD"), "ref: refs/heads/restore\n");
+      yield* fileSystem.writeFileString(path.join(admin, "index"), "");
+      yield* options?.progress?.onWorktreeClaimed?.(worktreePath) ?? Effect.void;
+      return {} as never;
+    }).pipe(Effect.orDie);
+
 effectIt.effect.each<{ async: boolean; exitCode: number | null; clearFails?: boolean }>([
   { async: false, exitCode: 0 },
   { async: false, exitCode: 1 },
@@ -2544,11 +2627,7 @@ effectIt.effect.each<{ async: boolean; exitCode: number | null; clearFails?: boo
           }),
         ),
     });
-    harness.createWorktree.mockImplementation(() =>
-      fileSystem
-        .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
-        .pipe(Effect.as({} as never), Effect.orDie),
-    );
+    harness.createWorktree.mockImplementation(mockClaimedCheckout(fileSystem, path, worktreePath));
     // A marker left behind would rerun setup on the retried start instead of opening the provider.
     if (input.clearFails === true)
       harness.setupDone.mockImplementation(() =>
@@ -2574,7 +2653,10 @@ effectIt.effect.each<{ async: boolean; exitCode: number | null; clearFails?: boo
     }
 
     // Setup stays pending unless it succeeds, so a failed or stopped one runs on the next send.
-    expect(harness.markSetupPending).toHaveBeenCalledWith(worktreePath);
+    expect(harness.markSetupPending).toHaveBeenCalledWith(
+      worktreePath,
+      expect.objectContaining({ claim: "git" }),
+    );
     const scriptFailed = !input.async && input.exitCode !== 0;
     const failed = scriptFailed || input.clearFails === true;
     expect(harness.setupDone).toHaveBeenCalledTimes(scriptFailed ? 0 : 1);
@@ -2613,16 +2695,15 @@ effectIt.effect("stops provider startup when the setup handoff fails after recre
       fileSystem,
       runSetup,
     });
-    harness.createWorktree.mockImplementation(() =>
-      fileSystem
-        .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
-        .pipe(Effect.as({} as never), Effect.orDie),
-    );
+    harness.createWorktree.mockImplementation(mockClaimedCheckout(fileSystem, path, worktreePath));
     harness.markSetupPending.mockImplementation(() =>
       Effect.fail(new WorktreeSetupHandoffError({ worktreePath })),
     );
     yield* harness.start;
-    expect(harness.markSetupPending).toHaveBeenCalledWith(worktreePath);
+    expect(harness.markSetupPending).toHaveBeenCalledWith(
+      worktreePath,
+      expect.objectContaining({ claim: "git" }),
+    );
     expect(runSetup).not.toHaveBeenCalled();
     expect(harness.open).not.toHaveBeenCalled();
     expect(harness.projection().runs.at(-1)?.status).toBe("failed");

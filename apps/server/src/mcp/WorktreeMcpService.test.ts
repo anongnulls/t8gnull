@@ -395,6 +395,56 @@ describe("t3_worktree_handoff", () => {
     });
   });
 
+  it.effect.each(["deferred", "disabled", "initialized"] as const)(
+    "checks submodule readiness before binding a continuation or starting setup (%s)",
+    (state) =>
+      Effect.gen(function* () {
+        const harness = makeHarness({
+          git: {
+            createWorktree: (input, options) =>
+              Effect.gen(function* () {
+                const progress = options?.progress;
+                if (state === "disabled") {
+                  yield* progress?.onSubmodulesDisabled?.({ source: "settings" }) ?? Effect.void;
+                } else {
+                  yield* (
+                    progress?.onSubmodulesFinished?.({
+                      ok: state === "initialized",
+                      detail: null,
+                    }) ?? Effect.void
+                  );
+                }
+                return { worktree: { path: "/worktrees/project/new", refName: input.newRefName! } };
+              }),
+          },
+        });
+        const result = yield* runHandoff(harness, {
+          branch: "feature/continue",
+          continuationPrompt: "Keep going.",
+        });
+        expect(harness.dispatch).toHaveBeenCalledTimes(1);
+        expect(harness.dispatch.mock.calls[0]?.[0]).toMatchObject({
+          type: "thread.metadata.update",
+          worktreePath: result.worktreePath,
+        });
+        if (state === "deferred") {
+          expect(harness.dispatch.mock.calls[0]?.[0]).not.toHaveProperty("continuation");
+          expect(harness.runForThread).not.toHaveBeenCalled();
+          expect(result).toMatchObject({
+            submodulesDeferred: true,
+            continuation: { status: "skipped" },
+            setupScript: { status: "skipped" },
+          });
+          expect(result.note).toContain("submodules");
+          expect(result.note).toContain("new message");
+        } else {
+          expect(result.submodulesDeferred).toBe(false);
+          expect(result.continuation.status).toBe("scheduled");
+          expect(harness.runForThread).toHaveBeenCalledTimes(1);
+        }
+      }),
+  );
+
   it.effect("fails when the thread is already attached to a worktree", () => {
     const harness = makeHarness({
       thread: { branch: "feature/existing", worktreePath: "/worktrees/project/existing" },
@@ -450,6 +500,7 @@ describe("t3_worktree_handoff", () => {
       });
       expect(harness.createWorktree).toHaveBeenCalledWith(
         expect.objectContaining({ refName: "dev", baseRefName: "dev" }),
+        expect.objectContaining({ progress: expect.anything() }),
       );
       expect(result.startedFromOrigin).toBe(false);
     });
@@ -525,7 +576,10 @@ describe("t3_worktree_handoff", () => {
         path: "/home/user/.ssh/checkout",
       });
       const result = yield* runHandoff(harness, input);
-      expect(harness.createWorktree).toHaveBeenCalledWith(expect.objectContaining({ path: null }));
+      expect(harness.createWorktree).toHaveBeenCalledWith(
+        expect.objectContaining({ path: null }),
+        expect.objectContaining({ progress: expect.anything() }),
+      );
       expect(result.worktreePath).toBe("/worktrees/project/feature/elsewhere");
     });
   });

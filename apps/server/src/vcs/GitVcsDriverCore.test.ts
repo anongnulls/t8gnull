@@ -49,7 +49,14 @@ import * as ServerConfig from "../config.ts";
 import { isNonRepositoryGitStderr, makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
-import { PreparingThread, threadTransport } from "./threadCheckout.ts";
+import {
+  PreparingThread,
+  checkoutAttributes,
+  checkoutOverrides,
+  pinnedRemoteSettings,
+  rollbackMatches,
+  threadTransport,
+} from "./threadCheckout.ts";
 import { unsetInheritedRepositoryEnv } from "./VcsProcess.ts";
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
@@ -353,6 +360,113 @@ const writeTextFile = (
     yield* fileSystem.makeDirectory(pathService.dirname(filePath), { recursive: true });
     yield* fileSystem.writeFileString(filePath, contents);
   });
+
+describe("thread checkout safeguards", () => {
+  it("checkoutOverrides disables command keys and rejects ambiguous configuration", () => {
+    const keys =
+      "local\0hook.repo.command\0worktree\0hook.repo.event\0global\0filter.asset.clean\0local\0diff.asset.textconv\0";
+    assert.deepEqual(checkoutOverrides(keys, true), [
+      "-c",
+      "hook.repo.enabled=false",
+      "-c",
+      "filter.asset.clean=",
+      "-c",
+      "diff.asset.textconv=",
+    ]);
+    for (const malformed of [
+      "local\0",
+      "local\0filter.invalid=key.clean\0",
+      "global\0hook.test.command",
+    ])
+      assert.isNull(checkoutOverrides(malformed, false));
+    assert.deepEqual(checkoutOverrides("global\0credential.helper\0", true), []);
+    assert.isNull(checkoutOverrides("local\0credential.helper\0", true));
+    assert.isNull(checkoutOverrides("global\0remote.origin.vcs\0", true));
+  });
+
+  it("pinnedRemoteSettings copies only allowed fields for the exact remote", () => {
+    const pin = (records: string) =>
+      pinnedRemoteSettings("origin", "https://example.invalid/repo", records, "private", "checked");
+    assert.deepEqual(
+      pin("remote.origin.fetch\nmain\0remote.origin.other.fetch\nother\0remote.origin.prune\0"),
+      [
+        ["url.https://example.invalid/repo.insteadOf", "checked"],
+        ["remote.private.url", "checked"],
+        ["remote.private.followRemoteHEAD", "never"],
+        ["remote.private.fetch", "main"],
+        ["remote.private.prune", "true"],
+      ],
+    );
+    for (const record of [
+      "remote.origin.fetch\nmain",
+      "remote.origin.uploadpack\ncommand\0",
+      "remote.origin.url\nother\0",
+      "remote.origin.fetch\n\uFFFD\0",
+    ])
+      assert.isNull(pin(record));
+  });
+
+  it.effect(
+    "checkoutAttributes keeps source order, strips file BOMs and refuses incomplete path lists",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* makeTmpDir();
+        yield* writeTextFile(dir, "system", "\uFEFF*.txt -text");
+        yield* writeTextFile(dir, "global", "\uFEFF*.txt text");
+        const settings: string[] = [];
+        const read = (paths: string) =>
+          checkoutAttributes(
+            fs,
+            path,
+            (args) =>
+              Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout:
+                  args[0] === "var"
+                    ? path.join(dir, args[1] === "GIT_ATTR_SYSTEM" ? "system" : "global") + "\n"
+                    : paths,
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              }),
+            settings,
+            { GIT_DIR: dir, GIT_WORK_TREE: dir },
+            "before",
+            "after",
+          );
+        assert.deepEqual(yield* read(""), { forward: "after", reverse: "before" });
+        const global = path.join(dir, "global-attributes");
+        assert.deepEqual(settings, ["-c", "core.attributesfile=" + global]);
+        assert.equal(yield* fs.readFileString(global), "*.txt -text\n*.txt text\n");
+        assert.isNull(yield* read(".gitattributes"));
+        assert.isNull(yield* read("../.gitattributes\0"));
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("rollbackMatches requires exact bytes and permissions for nested files", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const trial = yield* makeTmpDir();
+      const live = yield* makeTmpDir();
+      const file = "nested/asset";
+      const matches = Effect.promise(() => rollbackMatches(path, trial, live));
+      for (const root of [trial, live]) yield* writeTextFile(root, file, "same");
+      assert.isTrue(yield* matches);
+      yield* writeTextFile(live, file, "same plus");
+      assert.isFalse(yield* matches);
+      yield* writeTextFile(live, file, "diff");
+      assert.isFalse(yield* matches);
+      if ((yield* HostProcess.Platform) !== "win32") {
+        yield* writeTextFile(live, file, "same");
+        NodeFS.chmodSync(path.join(trial, file), 0o700);
+        NodeFS.chmodSync(path.join(live, file), 0o600);
+        assert.isFalse(yield* matches);
+      }
+    }).pipe(Effect.provide(layerTest)),
+  );
+});
 
 const makeReviewDiffFileContentsInput = (
   cwd: string,
@@ -7220,6 +7334,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       "resumed",
       "changed before prepare",
       "changed new branch",
+      "advanced before snapshot",
       "checkout failed",
       "unsupported transaction",
     ] as const)("holds the verified branch through checkout and claim (%s)", (scenario) =>
@@ -7229,7 +7344,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           const path = NodePath.join(yield* makeTmpDir(), "linked");
           yield* initRepoWithCommit(cwd);
           const first = yield* git(cwd, ["rev-parse", "HEAD"]);
-          const newBranch = scenario === "changed new branch";
+          const newBranch =
+            scenario === "changed new branch" || scenario === "advanced before snapshot";
           if (!newBranch) yield* git(cwd, ["branch", "feature"]);
           yield* writeTextFile(cwd, "updated", "new");
           yield* git(cwd, ["add", "."]);
@@ -7266,8 +7382,15 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           const spawner = ChildProcessSpawner.make((command) =>
             Effect.gen(function* () {
               if (ChildProcess.isStandardCommand(command)) {
+                if (
+                  scenario === "advanced before snapshot" &&
+                  command.args.includes("rev-parse") &&
+                  command.args.includes("info/attributes")
+                )
+                  advance();
                 if (command.args.includes("update-ref") && command.args.includes("--stdin")) {
-                  if (scenario === "changed before prepare" || newBranch) advance();
+                  if (scenario === "changed before prepare" || scenario === "changed new branch")
+                    advance();
                   if (scenario === "unsupported transaction")
                     return makeFailedHandle("unsupported");
                 }
@@ -7296,7 +7419,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             )
             .pipe(Effect.provideService(PreparingThread, true));
           if (newBranch) {
-            yield* checkout.pipe(Effect.flip);
+            const error = yield* checkout.pipe(Effect.flip);
+            assert.equal(error.operation, "GitVcsDriver.createWorktree.lockHead");
             assert.deepEqual(attempts, [0]);
             assert.equal(yield* git(cwd, ["rev-parse", "feature"]), second);
           } else if (scenario === "checkout failed" || scenario === "unsupported transaction") {
@@ -7324,6 +7448,78 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             assert.equal(attempts.at(-1), 0);
           }
           assert.isFalse(NodeFS.existsSync(marker));
+        }),
+      ),
+    );
+
+    it.effect.each([
+      "moving remote",
+      "tag",
+      "previous checkout",
+      "commit search",
+      "merge base",
+    ] as const)("resolves the requested worktree start before branch creation (%s)", (scenario) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const path = NodePath.join(yield* makeTmpDir(), "linked");
+          yield* initRepoWithCommit(cwd);
+          yield* git(cwd, ["commit", "--allow-empty", "-m", "chosen start"]);
+          const first = yield* git(cwd, ["rev-parse", "HEAD"]);
+          yield* git(cwd, ["branch", "base"]);
+          yield* git(cwd, ["commit", "--allow-empty", "-m", "later"]);
+          const second = yield* git(cwd, ["rev-parse", "HEAD"]);
+          let refName: string;
+          if (scenario === "moving remote") {
+            yield* git(cwd, ["remote", "add", "origin", cwd]);
+            yield* git(cwd, ["update-ref", "refs/remotes/origin/base", first]);
+            refName = "origin/base";
+          } else if (scenario === "tag") {
+            yield* git(cwd, ["tag", "-a", "release", "-m", "release", first]);
+            refName = "release";
+          } else if (scenario === "previous checkout") {
+            yield* git(cwd, ["checkout", "base"]);
+            yield* git(cwd, ["checkout", "-"]);
+            refName = "-";
+          } else if (scenario === "commit search") {
+            refName = ":/chosen start";
+          } else {
+            refName = "base...HEAD";
+          }
+          const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+          let advanced = false;
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (
+                scenario === "moving remote" &&
+                ChildProcess.isStandardCommand(command) &&
+                command.args.includes("branch") &&
+                command.args.includes("--no-track")
+              ) {
+                NodeChildProcess.execFileSync(
+                  "git",
+                  ["update-ref", "refs/remotes/origin/base", second, first],
+                  { cwd },
+                );
+                advanced = true;
+              }
+              return yield* delegate.spawn(command);
+            }),
+          );
+          const driver = yield* makeGitVcsDriverCore().pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          );
+          yield* driver
+            .createWorktree({ cwd, path, refName, newRefName: "feature" })
+            .pipe(Effect.provideService(PreparingThread, true));
+          assert.equal(yield* git(path, ["rev-parse", "HEAD"]), first);
+          if (scenario === "moving remote") {
+            assert.isTrue(advanced);
+            assert.equal(
+              yield* git(path, ["rev-parse", "--symbolic-full-name", "@{upstream}"]),
+              "refs/remotes/origin/base",
+            );
+          }
         }),
       ),
     );
@@ -7998,6 +8194,29 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             );
           }
         }).pipe(withGitFileProtocol),
+    );
+
+    it.effect("reports unknown submodule readiness when the thread cannot inspect HEAD", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* git(cwd, ["init"]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const finished: Array<{ ok: boolean; detail: string | null }> = [];
+        const update = driver.updateWorktreeSubmodules(cwd, {
+          progress: {
+            onSubmodulesFinished: (result) =>
+              Effect.sync(() => {
+                finished.push(result);
+              }),
+          },
+        });
+        yield* update;
+        assert.lengthOf(finished, 0);
+        yield* update.pipe(Effect.provideService(PreparingThread, true));
+        assert.lengthOf(finished, 1);
+        assert.isFalse(finished[0]!.ok);
+        assert.include(finished[0]!.detail, "verify submodules");
+      }),
     );
 
     it.effect(

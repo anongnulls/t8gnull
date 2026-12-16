@@ -299,6 +299,7 @@ const CheckoutMove = Context.Reference<{
 // Keep the verified ref locked until the claim callback returns.
 interface CheckoutLeaseState {
   readonly scope: Scope.Scope;
+  readonly startCommit: string | undefined;
   check: Effect.Effect<void, GitCommandError>;
 }
 const CheckoutLease = Context.Reference<CheckoutLeaseState | null>("t3/vcs/CheckoutLease", {
@@ -1610,6 +1611,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       if (!snapshot) return yield* unsafe();
       const lease = yield* CheckoutLease;
       if (subcommand === "checkout" && lease) {
+        if (lease.startCommit !== undefined && snapshot.head !== lease.startCommit) {
+          return yield* new GitCommandError({
+            operation: checkoutLockOperation,
+            cwd: input.cwd,
+            command: "git checkout",
+            detail: "The new branch changed before checkout. Review the branch and retry.",
+          });
+        }
         lease.check = yield* lockCheckoutHead(input.cwd, snapshot.head).pipe(
           Effect.provideService(Scope.Scope, lease.scope),
         );
@@ -8095,13 +8104,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     operation: string,
     input: GitVcsDriver.GitCreateBranchInput,
     fallbackErrorDetail: string,
+    startCommit?: string,
   ) {
     // `git branch` does not read a lone - as the previous checkout.
     const startPoint = input.startPoint === "-" ? "@{-1}" : input.startPoint;
     yield* executeGitWithStableDiagnostics(
       operation,
       input.cwd,
-      ["branch", "--no-track", "--", input.branch, startPoint],
+      ["branch", "--no-track", "--", input.branch, startCommit ?? startPoint],
       { fallbackErrorDetail },
     );
     const startRef = yield* executeGit(
@@ -8772,7 +8782,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ]).pipe(Effect.map((entry) => entry.length > 0));
     // worktree add leaves submodules empty, potentially omitting project skills, tools or source.
     const probe = yield* hasGitmodules(worktreePath).pipe(Effect.option);
-    if (probe._tag === "None") return;
+    if (probe._tag === "None") {
+      if ((yield* PreparingThread) && progress?.onSubmodulesFinished) {
+        yield* progress.onSubmodulesFinished({
+          ok: false,
+          detail: "Could not verify submodules. Review and initialize them separately.",
+        });
+      }
+      return;
+    }
     const hasSubmodules = probe.value;
     const submoduleMode = !hasSubmodules
       ? { value: "none" as const, source: "environment" as const }
@@ -9093,6 +9111,39 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return { reason, stillEmpty };
   });
 
+  // Resolve once before reading project settings or creating the branch.
+  // Keep the original name separately so remote branches can still be tracked.
+  const resolveWorktreeStart = Effect.fn("resolveWorktreeStart")(function* (
+    cwd: string,
+    ref: string,
+  ) {
+    const start = ref === "-" ? "@{-1}" : ref;
+    const search = start.startsWith(":/");
+    const separator = search || start.includes("^{/") ? -1 : start.indexOf("...");
+    // git branch accepts A...B when there is exactly one merge base.
+    const args =
+      separator < 0
+        ? ["rev-parse", "--verify", search ? start : start + "^{commit}"]
+        : [
+            "merge-base",
+            "--all",
+            "--",
+            start.slice(0, separator) || "HEAD",
+            start.slice(separator + 3) || "HEAD",
+          ];
+    const operation = "GitVcsDriver.createWorktree.resolveStart";
+    const result = yield* executeGitWithStableDiagnostics(operation, cwd, args);
+    const commit = result.stdout.trim();
+    if (result.stdoutTruncated || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit))
+      return yield* new GitCommandError({
+        operation,
+        cwd,
+        command: "git " + args[0],
+        detail: "The worktree start point did not resolve to a single commit.",
+      });
+    return commit;
+  });
+
   const createWorktree = Effect.fn("createWorktree")(function* (
     input: VcsCreateWorktreeInput,
     options: GitVcsDriver.CreateWorktreeOptions | undefined,
@@ -9165,12 +9216,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return candidate;
     });
     const newRefName = input.newRefName;
+    const preparing = yield* PreparingThread;
+    const startCommit =
+      preparing && newRefName ? yield* resolveWorktreeStart(input.cwd, input.refName) : undefined;
     // Read sparse patterns before the branch exists so a missing pattern file leaves nothing behind.
     // Older Git still creates worktrees normally, but cannot prove ownership for cancellation.
     const { rawWorktreePath, sparsePatterns, addHelp } = yield* Effect.all(
       {
         rawWorktreePath: resolveWorktreePath,
-        sparsePatterns: readWorktreeSparsePatterns(input.cwd, input.refName),
+        sparsePatterns: readWorktreeSparsePatterns(input.cwd, startCommit ?? input.refName),
         addHelp: newRefName
           ? executeGit(
               "GitVcsDriver.createWorktree.capabilities",
@@ -9211,6 +9265,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.createWorktree.createBranch",
         { cwd: input.cwd, branch: newRefName, startPoint: input.refName },
         "git branch failed",
+        startCommit,
       );
     }
     const checkoutRef = newRefName ?? input.refName;
@@ -9241,7 +9296,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { concurrency: "unbounded" },
     );
     const checkoutWorkers = configuredCheckoutWorkers ?? "0";
-    const preparing = yield* PreparingThread;
     // The clone cache publishes files before we can verify and lock the branch.
     const fastCheckout =
       !preparing &&
@@ -9304,6 +9358,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             );
           const lease: CheckoutLeaseState = {
             scope: yield* Effect.scope,
+            startCommit,
             check: preparing ? Effect.fail(checkoutLockError(worktreePath)) : Effect.void,
           };
           yield* executeGitWithStableDiagnostics(

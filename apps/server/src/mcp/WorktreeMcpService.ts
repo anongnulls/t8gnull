@@ -272,6 +272,14 @@ const make = Effect.gen(function* () {
     // Mask interruption after worktree creation through setup; binding can detach and interrupt the caller.
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
+        // A task folder can have multiple concurrent checkouts. Any deferral pauses the whole handoff.
+        let submodulesDeferred = false;
+        const progress = {
+          onSubmodulesFinished: ({ ok }: { readonly ok: boolean }) =>
+            Effect.sync(() => {
+              if (!ok) submodulesDeferred = true;
+            }),
+        };
         const worktree = yield* restore(
           Effect.suspend(
             (): Effect.Effect<
@@ -284,13 +292,16 @@ const make = Effect.gen(function* () {
             > =>
               taskPlan === null
                 ? gitWorkflow
-                    .createWorktree({
-                      cwd: projectCwd,
-                      refName: worktreeBaseRef,
-                      newRefName: input.branch,
-                      baseRefName,
-                      path: null,
-                    })
+                    .createWorktree(
+                      {
+                        cwd: projectCwd,
+                        refName: worktreeBaseRef,
+                        newRefName: input.branch,
+                        baseRefName,
+                        path: null,
+                      },
+                      { progress },
+                    )
                     .pipe(Effect.map((created) => ({ ...created.worktree, taskFolder: null })))
                 : taskFolders
                     .create({
@@ -300,6 +311,8 @@ const make = Effect.gen(function* () {
                       baseBranch: input.baseRef,
                       startFromOrigin,
                       projectCommands: projectCommandsNow,
+                      projectProgress: progress,
+                      repositoryProgress: progress,
                     })
                     .pipe(
                       Effect.map((created) => {
@@ -317,6 +330,7 @@ const make = Effect.gen(function* () {
           ).pipe(asOperationFailed("Unable to create the worktree")),
         );
         const worktreePath = worktree.path;
+        const continuationPrompt = submodulesDeferred ? undefined : input.continuationPrompt;
 
         const reportFailed = (logMessage: string) =>
           Effect.catchCause((cause: Cause.Cause<unknown>) => {
@@ -375,12 +389,12 @@ const make = Effect.gen(function* () {
               worktreePath,
               expectedWorktreePath: null,
               // Binding detaches the session and ends the caller; a later send could lose the race.
-              ...(input.continuationPrompt === undefined
+              ...(continuationPrompt === undefined
                 ? {}
                 : {
                     continuation: {
                       messageId: ids.continuationMessageId,
-                      text: input.continuationPrompt,
+                      text: continuationPrompt,
                     },
                   }),
             })
@@ -405,7 +419,7 @@ const make = Effect.gen(function* () {
 
         const bound = yield* recheckAndBind;
         const continuation: WorktreeMcpContinuationStatus =
-          input.continuationPrompt === undefined
+          continuationPrompt === undefined
             ? { status: "skipped" }
             : {
                 status: "scheduled",
@@ -422,7 +436,7 @@ const make = Effect.gen(function* () {
 
         let setupScript: WorktreeMcpSetupScriptStatus = { status: "skipped" };
         const setupPermission = input.runSetupScript === false ? null : yield* projectCommandsNow;
-        if (setupPermission === "permitted") {
+        if (!submodulesDeferred && setupPermission === "permitted") {
           setupScript = yield* setupScriptRunner
             .runForThread({
               threadId: scope.thread.threadId,
@@ -459,12 +473,15 @@ const make = Effect.gen(function* () {
           branch: worktree.refName,
           baseRef,
           startedFromOrigin,
+          submodulesDeferred,
           setupScript,
           continuation,
           note: `${
-            continuation.status === "scheduled"
-              ? "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; the queued continuation prompt then starts the next turn inside the worktree with the conversation preserved. The worktree is not removed automatically when the thread is deleted."
-              : "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; the conversation continues inside the worktree when the thread receives its next message. Pass continuationPrompt to resume automatically. The worktree is not removed automatically when the thread is deleted."
+            submodulesDeferred
+              ? "Handoff recorded. The current turn ends when this session detaches. Submodule preparation was deferred. No setup script ran and no continuation was queued. Wait for the operator to review and initialize the required submodules and complete any authorized setup. Send a new message to resume in this worktree. The worktree remains after thread deletion."
+              : continuation.status === "scheduled"
+                ? "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; the queued continuation prompt then starts the next turn inside the worktree with the conversation preserved. The worktree is not removed automatically when the thread is deleted."
+                : "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; the conversation continues inside the worktree when the thread receives its next message. Pass continuationPrompt to resume automatically. The worktree is not removed automatically when the thread is deleted."
           }${
             setupPermission === "agent-below-full-access"
               ? " Project setup scripts do not run for a handoff from a thread below Full access."

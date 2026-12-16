@@ -80,6 +80,7 @@ const handoffFrom = <A, E>(
     >;
     readonly project: string;
     readonly writeLayout: Effect.Effect<void>;
+    readonly addSubmodules: (target: "single" | "project" | "tracked") => Effect.Effect<void>;
     readonly layoutRan: Effect.Effect<boolean>;
     readonly setupScriptRuns: ReadonlyArray<string>;
   }) => Effect.Effect<A, E, HandoffServices>,
@@ -215,6 +216,32 @@ const handoffFrom = <A, E>(
           ),
           Effect.orDie,
         ),
+      addSubmodules: (target) =>
+        Effect.gen(function* () {
+          const sibling = path.join(tmp, "sibling");
+          if (target !== "single") {
+            yield* run(tmp, "clone", "--local", "--quiet", project, sibling);
+            state.trackedFolders = [{ path: sibling, name: "sibling" }];
+          }
+          const cwd = target === "tracked" ? sibling : project;
+          const commit = (yield* run(cwd, "rev-parse", "HEAD")).stdout.trim();
+          yield* fileSystem.writeFileString(
+            path.join(cwd, ".gitmodules"),
+            '[submodule "shared"]\n\tpath = shared\n\turl = ../shared\n',
+          );
+          yield* run(cwd, "add", ".gitmodules");
+          yield* run(cwd, "update-index", "--add", "--cacheinfo", "160000", commit, "shared");
+          yield* run(
+            cwd,
+            "-c",
+            "user.email=handoff@example.test",
+            "-c",
+            "user.name=Handoff",
+            "commit",
+            "-m",
+            "add submodule",
+          );
+        }).pipe(Effect.orDie),
       writeLayout: fileSystem
         .writeFileString(
           path.join(project, T3_PROJECT_FILE_NAME),
@@ -281,6 +308,21 @@ it.live("t3_worktree_handoff from a Full access thread runs an approved layout c
 );
 
 const fullAccess: Modes = { runtimeMode: "full-access", interactionMode: "default" };
+it.live.each(["single", "project", "tracked"] as const)(
+  "reports deferred submodules in the %s checkout and skips setup",
+  (target) =>
+    handoffFrom(fullAccess, ({ addSubmodules, handoff, setupScriptRuns }) =>
+      Effect.gen(function* () {
+        yield* addSubmodules(target);
+        const result = yield* handoff;
+        assert.deepEqual(setupScriptRuns, []);
+        assert.isTrue(result.submodulesDeferred);
+        assert.deepEqual(result.setupScript, { status: "skipped" });
+        assert.include(result.note, "submodules");
+      }),
+    ),
+);
+
 const limitedToAuto: ManagedPolicySummary = {
   organization: "Example Corp",
   lockedSettings: [],

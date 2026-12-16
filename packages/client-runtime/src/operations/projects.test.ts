@@ -123,6 +123,14 @@ describe("add project shared logic", () => {
     expect(getCloneDirectoryName("github.com:owner/repo.git?ref=main")).toBe("repo");
   });
 
+  it("distinguishes SCP host and port prefixes from clone directory names", () => {
+    expect(getCloneDirectoryName("g@forge.example:")).toBe("");
+    expect(getCloneDirectoryName("git@forge.example:2222")).toBe("");
+    expect(getCloneDirectoryName("git@forge.example:2222/team/repo.git")).toBe("repo");
+    expect(getCloneDirectoryName("git@team@forge.example:2222")).toBe("");
+    expect(getCloneDirectoryName("local/dir@forge.example:2222")).toBe("2222");
+  });
+
   it("lays clone folders out like ghq only when asked, and only when the URL is safe", () => {
     expect(getCloneDirectoryPath("git@github.com:owner/repo.git", false)).toBe("repo");
     expect(getCloneDirectoryPath("git@github.com:owner/repo.git", true)).toBe(

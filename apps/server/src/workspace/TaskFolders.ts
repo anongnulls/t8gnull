@@ -152,6 +152,10 @@ export class TaskFolders extends Context.Service<
        */
       readonly projectCommands: ProjectCommandsNow;
       readonly projectProgress?: GitVcsDriver.CreateWorktreeProgress;
+      readonly repositoryProgress?: Pick<
+        GitVcsDriver.CreateWorktreeProgress,
+        "onSubmodulesFinished"
+      >;
       /** As soon as the folder is recorded, so a cancelled caller knows what to remove. */
       readonly onClaimed?: (taskFolder: TaskFolder, branch: string) => Effect.Effect<void>;
       readonly onRepository?: (progress: {
@@ -360,6 +364,18 @@ const layoutAnchor = (
 };
 
 const isGitCommandError = Schema.is(GitCommandError);
+
+// These checks precede branch creation, or signal that another writer may own the branch now.
+const preserveBranchOnFailure = new Set([
+  "GitVcsDriver.createWorktree.checkRoot",
+  "GitVcsDriver.createWorktree.checkTracked",
+  "GitVcsDriver.createWorktree.resolveStart",
+  "GitVcsDriver.createWorktree.readProjectFile",
+  "GitVcsDriver.createWorktree.readSparsePatterns",
+  "GitVcsDriver.createWorktree.capabilities",
+  "GitVcsDriver.createWorktree.createBranch",
+  "GitVcsDriver.createWorktree.lockHead",
+]);
 
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -1173,6 +1189,7 @@ const make = Effect.gen(function* () {
     startFromOrigin: boolean,
     baseBranch: string | undefined,
     recordBranch: <A, E>(exit: Exit.Exit<A, E>) => Effect.Effect<void>,
+    progress?: Pick<GitVcsDriver.CreateWorktreeProgress, "onSubmodulesFinished">,
   ) {
     const worktreePath = mapped(taskFolder, repository.path);
     // The project's own checkout (a post-checkout hook, say) already provided this repository.
@@ -1185,13 +1202,16 @@ const make = Effect.gen(function* () {
     yield* fileSystem.makeDirectory(path.dirname(worktreePath), { recursive: true });
     const start = yield* repositoryStart(repository.path, startFromOrigin, baseBranch);
     yield* git
-      .createWorktree({
-        cwd: repository.path,
-        refName: start.refName,
-        newRefName: branch,
-        baseRefName: start.baseRefName,
-        path: worktreePath,
-      })
+      .createWorktree(
+        {
+          cwd: repository.path,
+          refName: start.refName,
+          newRefName: branch,
+          baseRefName: start.baseRefName,
+          path: worktreePath,
+        },
+        progress === undefined ? {} : { progress },
+      )
       .pipe(
         Effect.onExit(recordBranch),
         // Git keeps a worktree whose post-checkout hook failed. Remove that one by its path: the
@@ -1256,7 +1276,7 @@ const make = Effect.gen(function* () {
         ...(taskPlan.projectIsRepository ? [taskPlan.projectRoot] : []),
         ...taskPlan.trackedRepositories,
       ];
-      // A layout command may check out a branch that was already there; a rollback leaves it.
+      // Rollback must preserve existing branches and any branch that another writer may own.
       const hadBranch = new Set<string>();
       let layoutStarted = false;
       // Where this attempt may make the branch: none of them had it when listed.
@@ -1275,15 +1295,17 @@ const make = Effect.gen(function* () {
         (cwd: string) =>
         <A, E>(exit: Exit.Exit<A, E>) =>
           Effect.sync(() => {
-            const refused =
+            const preserve =
               Exit.isFailure(exit) &&
               exit.cause.reasons.some(
                 (reason) =>
                   Cause.isFailReason(reason) &&
                   isGitCommandError(reason.error) &&
-                  reason.error.operation === "GitVcsDriver.createWorktree.createBranch",
+                  preserveBranchOnFailure.has(reason.error.operation),
               );
-            if (branchMissingIn.has(cwd) && !refused) branchMadeIn.push(cwd);
+            // Guard both removal of a registered checkout and the later branch-only cleanup.
+            if (preserve || !branchMissingIn.has(cwd)) hadBranch.add(cwd);
+            else branchMadeIn.push(cwd);
           });
       return yield* Effect.gen(function* () {
         yield* fileSystem.makeDirectory(root, { recursive: true });
@@ -1410,6 +1432,7 @@ const make = Effect.gen(function* () {
                     input.startFromOrigin,
                     input.baseBranch,
                     recordBranch(repository.path),
+                    input.repositoryProgress,
                   )
               ).pipe(
                 Effect.tap((worktree) =>

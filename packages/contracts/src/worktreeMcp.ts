@@ -18,12 +18,13 @@ export const WorktreeMcpHandoffInput = Schema.Struct({
   ),
   runSetupScript: Schema.optional(
     Schema.Boolean.annotate({
-      description: "Default true.",
+      description: "Enabled by default. Skipped if submodule preparation is deferred.",
     }),
   ),
   continuationPrompt: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(120_000)).annotate({
-      description: "Work to resume in the worktree next turn. Omitted: thread waits.",
+      description:
+        "Work to resume in the worktree next turn. The thread waits if omitted or submodule preparation is deferred.",
     }),
   ),
 });
@@ -68,6 +69,10 @@ export const WorktreeMcpHandoffResult = Schema.Struct({
   branch: GitRefName,
   baseRef: GitRefName,
   startedFromOrigin: Schema.Boolean,
+  submodulesDeferred: Schema.Boolean.annotate({
+    description:
+      "True if any checkout deferred submodule preparation. Setup and automatic continuation were skipped.",
+  }),
   setupScript: WorktreeMcpSetupScriptStatus,
   continuation: WorktreeMcpContinuationStatus,
   note: Schema.String,

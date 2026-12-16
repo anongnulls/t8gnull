@@ -611,6 +611,16 @@ it.layer(
                         return yield* refusePartialCheckout(input, options);
                       creations++;
                       yield* fs.makeDirectory(cwd, { recursive: true }).pipe(Effect.orDie);
+                      const admin = path.join(baseDir, ".git", "worktrees", "feature");
+                      yield* fs.makeDirectory(admin, { recursive: true }).pipe(Effect.orDie);
+                      yield* fs
+                        .writeFileString(path.join(admin, "HEAD"), "ref: refs/heads/feature\n")
+                        .pipe(Effect.orDie);
+                      yield* fs.writeFileString(path.join(admin, "index"), "").pipe(Effect.orDie);
+                      yield* fs
+                        .writeFileString(path.join(worktreePath, ".git"), "gitdir: " + admin + "\n")
+                        .pipe(Effect.orDie);
+                      yield* options?.progress?.onWorktreeClaimed?.(worktreePath) ?? Effect.void;
                       const cleanup = yield* withWorkspaceLease(
                         worktreePath,
                         Effect.sync(() => {
