@@ -5,6 +5,7 @@ import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   DEFAULT_TERMINAL_ID,
+  GitCommandError,
   TERMINAL_BRACKETED_PASTE_START,
   TERMINAL_BRACKETED_PASTE_END,
   type TerminalWriteInput,
@@ -59,6 +60,8 @@ import {
   layerThreadWorktreeRestore,
   makePrepareTerminalLaunch,
   ThreadWorktreeRestore,
+  WorktreeRecreateError,
+  WorktreeSetupHandoffError,
 } from "../workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { layerNoTaskFolders } from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
@@ -242,6 +245,22 @@ function openInput(overrides: Partial<TerminalOpenInput> = {}): TerminalOpenInpu
     ...overrides,
   };
 }
+
+const refusePartialCheckout: GitWorkflowService.GitWorkflowService["Service"]["createWorktree"] = (
+  input,
+  options,
+) =>
+  Effect.gen(function* () {
+    assert.isTrue(options?.resumeRegistration);
+    if (options?.progress?.onRegistrationVerified)
+      yield* options.progress.onRegistrationVerified(input.path!);
+    return yield* new GitCommandError({
+      operation: "GitVcsDriver.createWorktree.resume",
+      command: "git checkout",
+      cwd: input.cwd,
+      detail: "Existing files require manual completion.",
+    });
+  });
 
 const historyLogPath = (logsDir: string, threadId = "thread-1") =>
   Effect.service(Path.Path).pipe(
@@ -584,8 +603,10 @@ it.layer(
                 Layer.mock(GitWorkflowService.GitWorkflowService)({
                   pruneWorktrees: () => Effect.void,
                   listLocalBranchNames: () => Effect.succeed(["feature"]),
-                  createWorktree: () =>
+                  createWorktree: (input, options) =>
                     Effect.gen(function* () {
+                      if (options?.resumeRegistration)
+                        return yield* refusePartialCheckout(input, options);
                       creations++;
                       yield* fs.makeDirectory(cwd, { recursive: true }).pipe(Effect.orDie);
                       const cleanup = yield* withWorkspaceLease(
@@ -618,6 +639,7 @@ it.layer(
           yield* fs.makeDirectory(cwd, { recursive: true });
           const admin = path.join(baseDir, ".git", "worktrees", "feature");
           yield* fs.makeDirectory(admin, { recursive: true });
+          yield* fs.writeFileString(path.join(admin, "HEAD"), "ref: refs/heads/feature\n");
           yield* fs.writeFileString(path.join(cwd, ".git"), `gitdir: ${admin}\n`);
           yield* fs.writeFileString(path.join(cwd, "user.txt"), "preserve");
           const error = yield* launch.pipe(Effect.flip);
@@ -688,6 +710,7 @@ it.layer(
         const admin = path.join(baseDir, ".git", "worktrees", "child");
         yield* fs.makeDirectory(cwd, { recursive: true });
         yield* fs.makeDirectory(admin, { recursive: true });
+        yield* fs.writeFileString(path.join(admin, "HEAD"), "ref: refs/heads/feature\n");
         yield* fs.writeFileString(path.join(child, ".git"), `gitdir: ${admin}\n`);
         yield* fs.writeFileString(path.join(child, "user.txt"), "preserve");
         const projectId = ProjectId.make("project-1");
@@ -724,7 +747,9 @@ it.layer(
                   Layer.mock(ProjectService.ProjectService)({
                     getById: () => Effect.succeedSome({ workspaceRoot: baseDir } as never),
                   }),
-                  Layer.mock(GitWorkflowService.GitWorkflowService)({}),
+                  Layer.mock(GitWorkflowService.GitWorkflowService)({
+                    createWorktree: refusePartialCheckout,
+                  }),
                 ),
               ),
             ),
@@ -746,7 +771,14 @@ it.layer(
         const alias = path.join(worktreePath, "alias");
         yield* fs.symlink(child, alias);
         const aliased = path.join(alias, path.relative(child, cwd));
-        for (const target of [cwd, aliased]) {
+        // Preserve the parent component for the OS to interpret after following the link.
+        const link = path.join(baseDir, "other-link");
+        const nested = path.join(child, "sub");
+        yield* fs.makeDirectory(nested);
+        yield* fs.symlink(nested, link);
+        const throughParent = link + path.sep + "..";
+        const targets = path.sep === "/" ? [cwd, aliased, throughParent] : [cwd, aliased];
+        for (const target of targets) {
           assert.equal((yield* launch(target).pipe(Effect.flip))._tag, "TerminalCwdStatError");
         }
         assert.equal(ptyAdapter.spawnInputs.length, 0);
@@ -766,6 +798,129 @@ it.layer(
           Effect.sync(() => setups++),
         );
         assert.equal(setups, 0);
+      }),
+  );
+
+  it.effect.each(["handoff", "partial", "ordinary"] as const)(
+    "reports recovery failures for a missing terminal cwd (%s)",
+    (kind) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const { manager, ptyAdapter, baseDir } = yield* createManager();
+        const worktreePath = path.join(baseDir, "missing");
+        const branch = "feature";
+        const cause =
+          kind === "handoff"
+            ? new WorktreeSetupHandoffError({ worktreePath })
+            : new WorktreeRecreateError({
+                worktreePath,
+                branch,
+                incomplete: kind === "partial",
+                cause: "unavailable",
+              });
+        const prepare = yield* makePrepareTerminalLaunch(() =>
+          Effect.succeed({
+            id: ThreadId.make("thread-1"),
+            projectId: ProjectId.make("project-1"),
+            worktreePath,
+            branch,
+          }),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              layerNoTaskFolders,
+              Layer.mock(ThreadWorktreeRestore)({ restoreLeased: () => Effect.fail(cause) }),
+            ),
+          ),
+        );
+        const { input, recover } = yield* prepare(openInput({ cwd: worktreePath }));
+        const failure = yield* manager
+          .attachOutputStream(input, "viewer")
+          .pipe(
+            Stream.provideService(TerminalManager.TerminalCwdRecovery, recover),
+            Stream.runHead,
+            Effect.flip,
+          );
+        assert.equal(ptyAdapter.spawnInputs.length, 0);
+        if (kind === "ordinary") {
+          assert.equal(failure._tag, "TerminalCwdNotFoundError");
+          return;
+        }
+        assert.equal(failure._tag, "TerminalCwdStatError");
+        if (failure._tag === "TerminalCwdStatError") assert.strictEqual(failure.cause, cause);
+      }),
+  );
+
+  it.effect.each(["root", "child", "alias", "broken", "missing"] as const)(
+    "resolves the requested checkout without depending on unrelated siblings (%s)",
+    (target) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { manager, ptyAdapter, baseDir } = yield* createManager();
+        const root = path.join(baseDir, "task");
+        const child = path.join(root, "child");
+        const broken = path.join(root, "loop");
+        const missing = path.join(child, "missing");
+        const sub = path.join(child, "sub");
+        const link = path.join(baseDir, "link");
+        yield* fs.makeDirectory(sub, { recursive: true });
+        yield* fs.symlink(sub, link);
+        yield* fs.symlink(broken, broken);
+        const projectId = ProjectId.make("project-1");
+        const find = vi.fn(() =>
+          Effect.succeed({
+            root,
+            projectId,
+            projectRoot: baseDir,
+            anchor: baseDir,
+            projectPath: root,
+            projectIsWorktree: false,
+            repositories: [
+              { name: "child", worktreePath: child, repositoryPath: baseDir },
+              { name: "loop", worktreePath: broken, repositoryPath: baseDir },
+            ],
+          }),
+        );
+        const prepare = yield* makePrepareTerminalLaunch(() =>
+          Effect.succeed({
+            id: ThreadId.make("thread-1"),
+            projectId,
+            worktreePath: root,
+            branch: "feature",
+          }),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(TaskFolders.TaskFolders)({ find }),
+              Layer.mock(ThreadWorktreeRestore)({
+                restoreLeased: () => fs.symlink(sub, missing).pipe(Effect.orDie),
+              }),
+            ),
+          ),
+        );
+        const cwd = { alias: path.sep === "/" ? link + "/.." : link, root, child, broken, missing }[
+          target
+        ];
+        const launch = prepare(openInput({ cwd })).pipe(
+          Effect.flatMap(({ input, recover }) =>
+            manager
+              .open(input)
+              .pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, recover)),
+          ),
+        );
+        if (target === "broken") {
+          assert.equal((yield* launch.pipe(Effect.flip))._tag, "TerminalCwdStatError");
+          assert.equal(ptyAdapter.spawnInputs.length, 0);
+          return;
+        }
+        const session = yield* launch;
+        const expected = yield* fs.realPath(cwd);
+        assert.equal(session.cwd, expected);
+        assert.equal(ptyAdapter.spawnInputs[0]?.cwd, expected);
+        assert.equal((yield* launch).pid, session.pid);
+        assert.equal(ptyAdapter.spawnInputs.length, 1);
+        if (target === "root") expect(find).not.toHaveBeenCalled();
       }),
   );
 

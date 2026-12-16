@@ -147,6 +147,8 @@ export interface ExecuteGitProgress {
 }
 
 export interface CreateWorktreeProgress {
+  /** During recovery, the repository, registration and branch match. Locks or partial files may still prevent checkout. */
+  readonly onRegistrationVerified?: (worktreePath: string) => Effect.Effect<void>;
   /**
    * Runs uninterruptibly once the worktree exists; from then on the caller owns its cleanup.
    * For new-branch calls on Git supporting add --reason, cancellation before the claim removes what it made.

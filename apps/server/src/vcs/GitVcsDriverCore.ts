@@ -1550,7 +1550,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         cwd: input.cwd,
         args: [...checkoutConfig, ...args],
         env: { ...trial, GIT_CONFIG: undefined, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
-        ...(trial ? { timeoutMs: null } : {}),
+        ...(trial?.GIT_DIR ? { timeoutMs: null } : {}),
         allowNonZeroExit: true,
       }).pipe(
         Effect.provideService(PreparingThread, false),
@@ -8945,6 +8945,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     worktreePath: string,
     branch: string,
     resolveCommonDir: ReturnType<typeof readGitCommonDir>,
+    onVerified: GitVcsDriver.CreateWorktreeProgress["onRegistrationVerified"],
   ) {
     const operation = "GitVcsDriver.createWorktree.resume";
     const unsafe = (cause?: unknown) =>
@@ -8957,37 +8958,57 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "The interrupted worktree cannot be safely resumed. Review its registration and files.",
       });
     const common = yield* resolveCommonDir;
-    if (!common || (yield* readGitCommonDir(worktreePath)) !== common) return yield* unsafe();
-    const adminDir = yield* runGitStdout(operation, worktreePath, [
-      "rev-parse",
-      "--absolute-git-dir",
-    ]).pipe(
-      Effect.flatMap((dir) => fileSystem.realPath(dir.replace(/\r?\n$/, ""))),
-      Effect.mapError(unsafe),
-    );
-    if (path.dirname(adminDir) !== path.join(common, "worktrees")) return yield* unsafe();
-    const registration = yield* fileSystem
-      .readFileString(path.join(adminDir, "gitdir"))
-      .pipe(Effect.mapError(unsafe));
-    const registered = path.resolve(adminDir, registration.replace(/\r?\n$/, ""));
-    const realWorktree = yield* fileSystem.realPath(worktreePath).pipe(Effect.mapError(unsafe));
-    if (
-      (yield* fileSystem.realPath(registered).pipe(Effect.mapError(unsafe))) !==
-      path.join(realWorktree, ".git")
-    )
-      return yield* unsafe();
-    const head = yield* runGitStdout(operation, worktreePath, ["symbolic-ref", "HEAD"]);
-    if (head.replace(/\r?\n$/, "") !== `refs/heads/${branch}`) return yield* unsafe();
+    const readRegistration = Effect.gen(function* () {
+      if (!common || (yield* readGitCommonDir(worktreePath)) !== common) return yield* unsafe();
+      const adminDir = yield* runGitStdout(operation, worktreePath, [
+        "rev-parse",
+        "--absolute-git-dir",
+      ]).pipe(
+        Effect.flatMap((dir) => fileSystem.realPath(dir.replace(/\r?\n$/, ""))),
+        Effect.mapError(unsafe),
+      );
+      if (path.dirname(adminDir) !== path.join(common, "worktrees")) return yield* unsafe();
+      const registration = yield* fileSystem
+        .readFileString(path.join(adminDir, "gitdir"))
+        .pipe(Effect.mapError(unsafe));
+      const registered = path.resolve(adminDir, registration.replace(/\r?\n$/, ""));
+      const realWorktree = yield* fileSystem.realPath(worktreePath).pipe(Effect.mapError(unsafe));
+      if (
+        (yield* fileSystem.realPath(registered).pipe(Effect.mapError(unsafe))) !==
+        path.join(realWorktree, ".git")
+      )
+        return yield* unsafe();
+      const head = yield* runGitStdout(operation, worktreePath, ["symbolic-ref", "HEAD"]);
+      if (head.replace(/\r?\n$/, "") !== `refs/heads/${branch}`) return yield* unsafe();
+      const stat = yield* fileSystem.stat(adminDir).pipe(Effect.mapError(unsafe));
+      const key = [
+        realWorktree,
+        adminDir,
+        stat.dev,
+        Option.getOrNull(stat.ino),
+        Option.getOrNull(stat.birthtime)?.getTime(),
+      ].join("\0");
+      return { adminDir, key };
+    });
+    const { adminDir, key } = yield* readRegistration;
+    if (onVerified) yield* onVerified(worktreePath);
     const locked = path.join(adminDir, "locked");
-    const reason = (yield* fileSystem.exists(locked).pipe(Effect.mapError(unsafe)))
-      ? (yield* fileSystem.readFileString(locked).pipe(Effect.mapError(unsafe))).trim()
-      : undefined;
+    const readLock = Effect.gen(function* () {
+      return (yield* fileSystem.exists(locked))
+        ? (yield* fileSystem.readFileString(locked)).trim()
+        : undefined;
+    }).pipe(Effect.mapError(unsafe));
+    const reason = yield* readLock;
     if (
       reason !== undefined &&
       !/^t3-create-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(reason)
     )
       return yield* unsafe();
     const stillEmpty = Effect.gen(function* () {
+      // Registration callbacks and checkout preparation may both yield to
+      // external Git operations. Recheck before accepting or using this path.
+      if ((yield* readRegistration).key !== key || (yield* readLock) !== reason)
+        return yield* unsafe();
       const entries = yield* fileSystem.readDirectory(worktreePath);
       if (
         entries.length !== 1 ||
@@ -9101,7 +9122,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       });
     }
     const resume = options?.resumeRegistration
-      ? yield* verifyRegistration(worktreePath, input.refName, resolveCommonDir)
+      ? yield* verifyRegistration(
+          worktreePath,
+          input.refName,
+          resolveCommonDir,
+          options.progress?.onRegistrationVerified,
+        )
       : undefined;
     const lockReason =
       addHelp && `${addHelp.stdout}\n${addHelp.stderr}`.includes("--reason")

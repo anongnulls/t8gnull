@@ -1046,7 +1046,14 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
+      const recreateResult = yield* Effect.result(
+        restoreMissingWorktree(projection.thread).pipe(
+          Effect.filterOrElse(
+            (recreated) => recreated !== undefined,
+            () => worktreeRestore.pendingSetup(projection.thread),
+          ),
+        ),
+      );
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
         const { worktreePath } = projection.thread;
@@ -1065,10 +1072,7 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      if (recreateResult.success !== undefined)
-        yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
-      const recreated =
-        recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread));
+      const recreated = recreateResult.success;
       if (recreated !== undefined) {
         const { project, worktreePath } = recreated;
         // Opening the setup terminal takes its own workspace lease.

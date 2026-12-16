@@ -317,7 +317,17 @@ export const checkoutAttributes = Effect.fn("checkoutAttributes")(function* (
   const global = path.join(env.GIT_DIR, "global-attributes");
   yield* fs.writeFileString(global, "");
   for (const key of ["GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"]) {
-    const resolved = yield* probe(["var", key]);
+    // An unset location exits 1 with empty stderr. Keep real diagnostics
+    // distinguishable from tracing, without changing tracing on the checkout.
+    const resolved = yield* probe(["var", key], {
+      GIT_TRACE: "0",
+      GIT_TRACE_SETUP: "0",
+      GIT_TRACE_PERFORMANCE: "0",
+      GIT_TRACE_REFS: "0",
+      GIT_TRACE2: "0",
+      GIT_TRACE2_EVENT: "0",
+      GIT_TRACE2_PERF: "0",
+    });
     if (
       (key === "GIT_ATTR_GLOBAL" || systemAttributesDisabled) &&
       resolved.exitCode === 1 &&

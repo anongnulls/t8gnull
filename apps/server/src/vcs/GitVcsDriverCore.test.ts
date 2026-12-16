@@ -1779,6 +1779,7 @@ describe("pullCurrentBranch", () => {
 
   it.effect.each([
     "irrelevant case",
+    "disabled system attributes with tracing",
     "global BOM",
     "ignored BOM",
     "system failure",
@@ -1870,9 +1871,23 @@ describe("pullCurrentBranch", () => {
         const driver = yield* makeGitVcsDriverCore().pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         );
-        const refresh = driver
-          .refreshCheckedOutBranch({ cwd, targetCommit })
-          .pipe(Effect.provideService(PreparingThread, true));
+        const host = yield* HostProcess.Environment;
+        const refresh = driver.refreshCheckedOutBranch({ cwd, targetCommit }).pipe(
+          Effect.provideService(PreparingThread, true),
+          Effect.provideService(
+            HostProcess.Environment,
+            scenario === "disabled system attributes with tracing"
+              ? {
+                  ...host,
+                  GIT_ATTR_NOSYSTEM: "true",
+                  GIT_TRACE: "1",
+                  GIT_TRACE2: "1",
+                  GIT_TRACE_PERFORMANCE: "1",
+                  GIT_TRACE_SETUP: "1",
+                }
+              : host,
+          ),
+        );
         if (!gitAtLeast(42)) {
           assert.include((yield* refresh.pipe(Effect.flip)).detail, "Git 2.42");
           return;
@@ -7180,6 +7195,63 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
   });
 
   describe("worktree operations", () => {
+    it.effect.each([
+      "wrong repository",
+      "wrong branch",
+      "wrong backlink",
+      "changed branch",
+      "index lock",
+      "partial files",
+      "worktree lock",
+      "empty",
+    ] as const)(
+      "reports only verified interrupted registrations before recovery checks (%s)",
+      (scenario) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const path = NodePath.join(yield* makeTmpDir(), "interrupted");
+          const repository = scenario === "wrong repository" ? yield* makeTmpDir() : cwd;
+          if (repository !== cwd) yield* initRepoWithCommit(repository);
+          const branch = scenario === "wrong branch" ? "other" : "feature";
+          yield* git(repository, ["worktree", "add", "--no-checkout", "-b", branch, path, "HEAD"]);
+          const admin = yield* git(path, ["rev-parse", "--absolute-git-dir"]);
+          if (scenario === "wrong backlink")
+            yield* writeTextFile(admin, "gitdir", NodePath.join(cwd, ".git") + "\n");
+          if (scenario === "index lock") yield* writeTextFile(admin, "index.lock", "");
+          if (scenario === "changed branch") yield* git(cwd, ["branch", "replacement"]);
+          if (scenario === "partial files") yield* writeTextFile(path, "partial", "preserve");
+          if (scenario === "worktree lock")
+            yield* git(repository, ["worktree", "lock", "--reason", "operator lock", path]);
+          const registrations: string[] = [];
+          const resume = driver
+            .createWorktree(
+              { cwd, path, refName: "feature" },
+              {
+                resumeRegistration: true,
+                progress: {
+                  onRegistrationVerified: (verified) =>
+                    Effect.sync(() => {
+                      registrations.push(verified);
+                      if (scenario === "changed branch")
+                        NodeFS.writeFileSync(
+                          NodePath.join(admin, "HEAD"),
+                          "ref: refs/heads/replacement\n",
+                        );
+                    }),
+                },
+              },
+            )
+            .pipe(Effect.provideService(PreparingThread, true));
+          if (scenario === "empty") yield* resume;
+          else yield* resume.pipe(Effect.flip);
+          assert.deepEqual(registrations, scenario.startsWith("wrong") ? [] : [path]);
+          if (scenario === "partial files")
+            assert.equal(NodeFS.readFileSync(NodePath.join(path, "partial"), "utf8"), "preserve");
+        }),
+    );
+
     it.effect.each(["main", "linked"] as const)(
       "removes its worktree and branch when cancelled before the claim (%s)",
       (checkout) =>

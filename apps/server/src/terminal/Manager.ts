@@ -210,14 +210,17 @@ interface TerminalWorkspace {
   readonly worktreePath: string;
   readonly onMissing: (
     error: TerminalCwdNotFoundError,
-  ) => Effect.Effect<void, TerminalCwdNotFoundError>;
-  readonly ensureReady: Effect.Effect<void, TerminalCwdStatError>;
+  ) => Effect.Effect<void, TerminalCwdNotFoundError | TerminalCwdStatError>;
+  readonly ensureReady: Effect.Effect<string, TerminalCwdStatError>;
 }
 
 // Resolve the workspace only when a request enters the open/restart path.
 // Both callbacks run under its workspace lease.
 export class TerminalCwdRecovery extends Context.Reference<
-  Effect.Effect<TerminalWorkspace | undefined, TerminalCwdStatError>
+  Effect.Effect<
+    { readonly cwd: string; readonly workspace?: TerminalWorkspace } | undefined,
+    TerminalCwdStatError
+  >
 >("t3/terminal/TerminalCwdRecovery", { defaultValue: () => Effect.undefined }) {}
 
 export class TerminalManager extends Context.Service<
@@ -3125,7 +3128,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     if (stats.type !== "Directory") {
       return yield* new TerminalCwdNotDirectoryError({ cwd });
     }
-    if (workspace) yield* workspace.ensureReady;
+    return workspace ? yield* workspace.ensureReady : cwd;
   });
 
   const getSession = Effect.fn("terminal.getSession")(function* (
@@ -3934,7 +3937,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         }),
     );
     if (!existing) {
-      yield* assertValidCwd(input.cwd, workspace);
+      const cwd = yield* assertValidCwd(input.cwd, workspace);
       yield* flushPersist(input.threadId, terminalId);
       const inherited = yield* readHistory(input.threadId, terminalId);
       const history = new BoundedTerminalHistory(
@@ -3951,7 +3954,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       const session: TerminalSessionState = {
         threadId: input.threadId,
         terminalId,
-        cwd: input.cwd,
+        cwd,
         worktreePath: input.worktreePath ?? null,
         status: "starting",
         pid: null,
@@ -3999,7 +4002,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           startSession(
             session,
             {
-              cwd: input.cwd,
+              cwd,
               ...(input.worktreePath !== undefined ? { worktreePath: input.worktreePath } : {}),
               cols,
               rows,
@@ -4028,11 +4031,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       runtimeEnvChanged ||
       liveSession.worktreePath !== nextWorktreePath;
 
-    if (launchContextChanged || !liveSession.process) yield* assertValidCwd(input.cwd, workspace);
+    const cwd =
+      launchContextChanged || !liveSession.process
+        ? yield* assertValidCwd(input.cwd, workspace)
+        : input.cwd;
     if (input.stopOnSettle !== undefined) liveSession.stopOnSettle = input.stopOnSettle;
     if (launchContextChanged) {
       yield* stopProcess(liveSession);
-      liveSession.cwd = input.cwd;
+      liveSession.cwd = cwd;
       liveSession.worktreePath = nextWorktreePath;
       liveSession.runtimeEnv = nextRuntimeEnv;
       liveSession.runtimeUnsetEnv = nextRuntimeUnsetEnv;
@@ -4060,7 +4066,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       yield* startSession(
         liveSession,
         {
-          cwd: input.cwd,
+          cwd,
           worktreePath: liveSession.worktreePath,
           cols: targetCols,
           rows: targetRows,
@@ -4082,8 +4088,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     supportsSnapshotSequenceState?: boolean,
   ) =>
     Effect.flatMap(TerminalCwdRecovery, (resolve) =>
-      Effect.flatMap(resolve, (workspace) => {
-        const launch = workspace ? { ...input, worktreePath: workspace.worktreePath } : input;
+      Effect.flatMap(resolve, (resolved) => {
+        const workspace = resolved?.workspace;
+        const launch = {
+          ...input,
+          cwd: resolved?.cwd ?? input.cwd,
+          ...(workspace ? { worktreePath: workspace.worktreePath } : {}),
+        };
         return withWorkspaceLease(
           path.resolve(launch.worktreePath ?? launch.cwd),
           openWithWorkspaceLease(launch, workspace).pipe(

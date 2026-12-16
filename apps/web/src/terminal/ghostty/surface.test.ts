@@ -1,3 +1,7 @@
+import {
+  encodeTerminalBinaryFrame,
+  TERMINAL_FRAME_TYPE,
+} from "@t3tools/shared/terminalBinaryFrame";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   applyTerminalAttachStreamEvent,
@@ -267,6 +271,35 @@ describe("GhosttyTerminalSurface visibility", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("displays binary terminal launch failures without interpreting server text as terminal escapes", async () => {
+    const harness = createHarness();
+    const surface = await harness.create();
+    const socket = { onmessage: null as ((event: MessageEvent) => void) | null, close: vi.fn() };
+    vi.stubGlobal("WebSocket", function () {
+      return socket;
+    });
+    const onControl = vi.fn();
+    const connection = surface.attachBinaryStream("ws://localhost/ws/terminal", { onControl });
+    const control = {
+      type: "error",
+      phase: "launch",
+      reason: "incomplete-checkout",
+      message: "\x1b[6n",
+    };
+    const data = encodeTerminalBinaryFrame({
+      type: TERMINAL_FRAME_TYPE.control,
+      payload: JSON.stringify(control),
+    }).buffer;
+    socket.onmessage?.(new MessageEvent("message", { data }));
+    harness.flushFrame();
+    expect(harness.renderedSnapshot.rowData.map((row) => row.text).join("")).toContain(
+      "Checkout incomplete",
+    );
+    expect(onControl).toHaveBeenCalledWith(control);
+    expect(harness.onData).not.toHaveBeenCalled();
+    connection.close();
   });
 
   it("preserves shell Ctrl+A and ordinary application navigation", async () => {

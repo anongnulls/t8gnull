@@ -19,6 +19,7 @@ import {
   RunAttemptId,
   RunId,
   ScheduledTaskId,
+  TaskFolderError,
   ThreadId,
   ProjectId,
   WORKSPACE_MISSING_ERROR_CODE,
@@ -33,6 +34,9 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Digest from "effect/crypto/Digest";
+import * as Hex from "effect/encoding/Hex";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -49,6 +53,7 @@ import {
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import {
   layerThreadWorktreeRestore,
+  WorktreeSetupHandoffError,
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -333,7 +338,7 @@ const registrationStat = (ino = 1n) =>
 
 const restoreLeaseExists = vi.fn(() => Effect.succeed(false));
 const restoreLeaseCreateWorktree = vi.fn(() => Effect.succeed({} as never));
-const restoreLeaseFiles = new Set<string>();
+const restoreLeaseFiles = new Map<string, string>();
 // Each build is a server start over the same disk.
 const layerRestoreLeaseTest = () =>
   layerThreadWorktreeRestore.pipe(
@@ -346,7 +351,14 @@ const layerRestoreLeaseTest = () =>
             restoreLeaseFiles.has(target) ? Effect.succeed(true) : restoreLeaseExists(),
           realPath: (target: string) => Effect.succeed(normalize(target)),
           makeDirectory: () => Effect.void,
-          writeFileString: (target: string) => Effect.sync(() => restoreLeaseFiles.add(target)),
+          writeFileString: (target: string, value: string) =>
+            Effect.sync(() => restoreLeaseFiles.set(target, value)),
+          readFileString: (target: string) => Effect.succeed(restoreLeaseFiles.get(target)!),
+          rename: (from: string, to: string) =>
+            Effect.sync(() => {
+              restoreLeaseFiles.set(to, restoreLeaseFiles.get(from)!);
+              restoreLeaseFiles.delete(from);
+            }),
           remove: (target: string) =>
             restoreLeaseFiles.delete(target)
               ? Effect.void
@@ -404,6 +416,169 @@ effectIt.effect("restores a missing worktree before a send only under the worksp
   }).pipe(Effect.provide(layerRestoreLeaseTest())),
 );
 
+effectIt.effect.each([
+  "unbound setup",
+  "verified recovery",
+  "wrong branch",
+  "changed branch",
+  "setup handoff",
+  "failed identity",
+] as const)("persists verified recovery across restart: %s", (scenario) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const base = yield* fs.makeTempDirectoryScoped({ prefix: "thread-restore-" });
+    const worktreesDir = path.join(base, "worktrees");
+    const worktreePath = path.join(worktreesDir, "repo", "feature");
+    const projectId = ProjectId.make("project_restore");
+    const thread = {
+      id: ThreadId.make("thread_restore"),
+      projectId,
+      worktreePath,
+      branch: "feature",
+    };
+    const task = scenario === "verified recovery";
+    const child = task ? path.join(worktreePath, "child") : worktreePath;
+    const admin = path.join(base, ".git", "worktrees", "feature");
+    const repo = (name: string) => ({
+      name,
+      worktreePath: path.join(worktreePath, name),
+      repositoryPath: path.join(base, name),
+    });
+    const repositories = [repo("child")];
+    let failLookup = false;
+    let failIdentity = false;
+    const restoreLayer = layerThreadWorktreeRestore.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(FileSystem.FileSystem, {
+            ...fs,
+            stat: (target) =>
+              failIdentity && target === worktreePath
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "stat",
+                    }),
+                  )
+                : fs.stat(target),
+          }),
+          ServerSettings.layerTest(),
+          Layer.mock(ServerConfig.ServerConfig)({
+            stateDir: base,
+            worktreesDir,
+          } as ServerConfig.ServerConfig["Service"]),
+          Layer.mock(TaskFolders.TaskFolders)({
+            find: () =>
+              failLookup
+                ? Effect.fail(
+                    new TaskFolderError({ operation: "read", detail: "temporarily unavailable" }),
+                  )
+                : Effect.succeed(
+                    task
+                      ? {
+                          root: worktreePath,
+                          projectId,
+                          anchor: base,
+                          projectPath: worktreePath,
+                          projectRoot: base,
+                          projectIsWorktree: false,
+                          repositories,
+                        }
+                      : null,
+                  ),
+            restore: () => Effect.void,
+          }),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () => Effect.succeedSome({ workspaceRoot: base } as never),
+          }),
+          Layer.mock(GitWorkflow.GitWorkflowService)({
+            pruneWorktrees: () => Effect.void,
+            listLocalBranchNames: () => Effect.succeed(["feature"]),
+            createWorktree: (_input, options) =>
+              Effect.gen(function* () {
+                if (options?.resumeRegistration) {
+                  if (scenario !== "wrong branch")
+                    yield* options.progress?.onRegistrationVerified?.(child) ?? Effect.void;
+                  return yield* new GitCommandError({
+                    operation: "resume",
+                    command: "checkout",
+                    cwd: child,
+                    detail: "incomplete",
+                  });
+                }
+                yield* fs.makeDirectory(worktreePath, { recursive: true }).pipe(Effect.orDie);
+                failLookup = scenario === "setup handoff";
+                failIdentity = scenario === "failed identity";
+                return {} as never;
+              }),
+          }),
+        ),
+      ),
+    );
+    const rebuild = () => ThreadWorktreeRestore.pipe(Effect.provide(restoreLayer));
+    const first = yield* rebuild();
+    if (scenario === "setup handoff" || scenario === "failed identity") {
+      const outcome = yield* first.restore(thread).pipe(Effect.result);
+      failLookup = false;
+      failIdentity = false;
+      const restarted = yield* rebuild();
+      if (scenario === "failed identity") {
+        expect(outcome._tag).toBe("Failure");
+        expect((yield* restarted.pendingSetup(thread).pipe(Effect.flip)).message).toContain(
+          "manually",
+        );
+        return;
+      }
+      expect(yield* restarted.pendingSetup(thread)).toMatchObject({ worktreePath });
+      failLookup = true;
+      expect((yield* restarted.pendingSetup(thread).pipe(Effect.flip)).message).toContain("retry");
+      failLookup = false;
+      expect(yield* restarted.pendingSetup(thread)).toMatchObject({ worktreePath });
+      return;
+    }
+    yield* fs.makeDirectory(child, { recursive: true });
+    if (scenario === "unbound setup") {
+      const digest = yield* Digest.Digest;
+      const legacyKey = Hex.encode(
+        yield* digest.digest(Digest.sha256, new TextEncoder().encode(worktreePath)),
+      );
+      const folder = path.join(base, "pending-worktree-setup");
+      const marker = path.join(folder, legacyKey);
+      yield* fs.makeDirectory(folder);
+      yield* fs.writeFileString(marker, "");
+      const error = yield* first.pendingSetup(thread).pipe(Effect.flip);
+      expect(error.message).toContain(marker);
+      expect(error.message).toContain("manually");
+      expect(yield* fs.exists(marker)).toBe(true);
+      yield* fs.remove(marker);
+      expect(yield* first.pendingSetup(thread)).toBeUndefined();
+      return;
+    }
+    yield* fs.makeDirectory(admin, { recursive: true });
+    yield* fs.writeFileString(path.join(child, ".git"), `gitdir: ${admin}\n`);
+    const branch = (value: string) =>
+      fs.writeFileString(path.join(admin, "HEAD"), `ref: refs/heads/${value}\n`);
+    yield* branch(scenario === "wrong branch" ? "other" : "feature");
+    yield* first.restore(thread).pipe(Effect.flip);
+    yield* fs.writeFileString(path.join(admin, "index"), "");
+    if (scenario === "changed branch") yield* branch("other");
+    const next = yield* rebuild();
+    if (!task) {
+      expect(yield* next.pendingSetup(thread)).toBeUndefined();
+      return;
+    }
+    expect(yield* next.pendingSetup(thread)).toMatchObject({ worktreePath });
+    repositories.push(repo("added"));
+    yield* fs.makeDirectory(repo("added").worktreePath);
+    expect(yield* next.pendingSetup(thread)).toMatchObject({ worktreePath });
+    yield* fs.rename(child, child + ".saved");
+    yield* fs.makeDirectory(child);
+    expect(yield* next.pendingSetup(thread)).toBeUndefined();
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
 effectIt.effect(
   "blocks an unfinished registration and hands pending submodules to the operator",
   () =>
@@ -417,6 +592,7 @@ effectIt.effect(
       };
       const admin = "/tmp/provider-turn-start-project/.git/worktrees/feature-restore";
       const files = new Set([worktreePath, worktreePath + "/.git"]);
+      const contents = new Map<string, string>();
       let registration = 1n;
       const rebuild = () =>
         ThreadWorktreeRestore.pipe(
@@ -431,17 +607,36 @@ effectIt.effect(
                     exists: (target: string) => Effect.succeed(files.has(target)),
                     realPath: (target: string) => Effect.succeed(normalize(target)),
                     readDirectory: () => Effect.succeed([".git", "user.txt"]),
-                    readFileString: () => Effect.succeed(`gitdir: ${admin}\n`),
+                    readFileString: (target: string) =>
+                      Effect.succeed(contents.get(target) ?? `gitdir: ${admin}\n`),
                     makeDirectory: () => Effect.void,
-                    writeFileString: (target: string) => Effect.sync(() => files.add(target)),
+                    writeFileString: (target: string, value: string) =>
+                      Effect.sync(() => {
+                        contents.set(target, value);
+                        files.add(target);
+                      }),
                     remove: (target: string) => Effect.sync(() => files.delete(target)),
                     rename: (from: string, to: string) =>
                       Effect.sync(() => {
                         expect(files.delete(from)).toBe(true);
+                        if (contents.has(from)) contents.set(to, contents.get(from)!);
                         files.add(to);
                       }),
                   } as never),
-                  Layer.mock(GitWorkflow.GitWorkflowService)({}),
+                  Layer.mock(GitWorkflow.GitWorkflowService)({
+                    createWorktree: (_input, options) =>
+                      Effect.gen(function* () {
+                        yield* (
+                          options?.progress?.onRegistrationVerified?.(worktreePath) ?? Effect.void
+                        );
+                        return yield* new GitCommandError({
+                          operation: "resume",
+                          command: "checkout",
+                          cwd: worktreePath,
+                          detail: "partial checkout",
+                        });
+                      }),
+                  }),
                   Layer.mock(ProjectService.ProjectService)({
                     getById: () =>
                       Effect.succeedSome({
@@ -492,7 +687,7 @@ effectIt.effect(
 effectIt.effect("hands a checkout left by a failed recreate to the next restore for setup", () => {
   const worktreePath = `${managedWorktreesDir}/project/feature-restore`;
   let checkedOut = false;
-  const pendingSetupMarkers = new Set<string>();
+  const pendingSetupMarkers = new Map<string, string>();
   const createWorktree = vi.fn(() => {
     checkedOut = true;
     return Effect.fail(
@@ -537,17 +732,24 @@ effectIt.effect("hands a checkout left by a failed recreate to the next restore 
                 ),
               realPath: (target: string) => Effect.succeed(normalize(target)),
               readFileString: (target: string) =>
-                Effect.fail(
-                  PlatformError.systemError({
-                    _tag: "NotFound",
-                    module: "FileSystem",
-                    method: "readFileString",
-                    pathOrDescriptor: target,
-                  }),
-                ),
+                pendingSetupMarkers.has(target)
+                  ? Effect.succeed(pendingSetupMarkers.get(target)!)
+                  : Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "NotFound",
+                        module: "FileSystem",
+                        method: "readFileString",
+                        pathOrDescriptor: target,
+                      }),
+                    ),
               makeDirectory: () => Effect.void,
-              writeFileString: (target: string) =>
-                Effect.sync(() => pendingSetupMarkers.add(target)),
+              writeFileString: (target: string, value: string) =>
+                Effect.sync(() => pendingSetupMarkers.set(target, value)),
+              rename: (from: string, to: string) =>
+                Effect.sync(() => {
+                  pendingSetupMarkers.set(to, pendingSetupMarkers.get(from)!);
+                  pendingSetupMarkers.delete(from);
+                }),
               remove: (target: string) => Effect.sync(() => pendingSetupMarkers.delete(target)),
             } as never),
             layerWorktreeLocation(),
@@ -1515,7 +1717,9 @@ function makeLocalCommandHarness(input: {
     ),
   );
   const recreatedBeforeDispatch = { pending: input.recreatedBeforeDispatch === true };
-  const markSetupPending = vi.fn(() => Effect.void);
+  const markSetupPending = vi.fn<ThreadWorktreeRestore["Service"]["markSetupPending"]>(
+    () => Effect.void,
+  );
   const setupDone = vi.fn<ThreadWorktreeRestore["Service"]["setupDone"]>(() => Effect.void);
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provide(
@@ -2124,6 +2328,39 @@ effectIt.effect.each<{ async: boolean; exitCode: number | null; clearFails?: boo
         { type: "error", title: "Couldn't set up restored workspace" },
       ]);
     }
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+effectIt.effect("stops provider startup when the setup handoff fails after recreation", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "handoff-" });
+    const worktreePath = path.join(worktreesDir, "project", "restore");
+    const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      worktreesDir,
+      worktreePath,
+      fileSystem,
+      runSetup,
+    });
+    harness.createWorktree.mockImplementation(() =>
+      fileSystem
+        .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
+        .pipe(Effect.as({} as never), Effect.orDie),
+    );
+    harness.markSetupPending.mockImplementation(() =>
+      Effect.fail(new WorktreeSetupHandoffError({ worktreePath })),
+    );
+    yield* harness.start;
+    expect(harness.markSetupPending).toHaveBeenCalledWith(worktreePath);
+    expect(runSetup).not.toHaveBeenCalled();
+    expect(harness.open).not.toHaveBeenCalled();
+    expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+    expect(harness.projection().turnItems).toMatchObject([
+      { type: "error", failure: { message: expect.stringContaining("retry") } },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 

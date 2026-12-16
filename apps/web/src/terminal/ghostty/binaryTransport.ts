@@ -4,10 +4,12 @@ import {
   decodeTerminalBinaryFrame,
   encodeTerminalBinaryFrame,
   encodeTerminalResizeFrame,
+  terminalLaunchErrorMessage,
 } from "@t3tools/shared/terminalBinaryFrame";
 
 export interface BinaryTerminalTransportCallbacks {
   readonly onOutputBytes: (bytes: Uint8Array, offset: number, isSnapshot: boolean) => void;
+  readonly onLaunchError?: (message: string) => void;
   readonly onExited?: (exitCode: number) => void;
   readonly onControl?: (event: Record<string, unknown>) => void;
   readonly onClose?: () => void;
@@ -71,11 +73,18 @@ export function connectBinaryTerminalStream(
       ).getInt32(0, false);
       callbacks.onExited?.(code);
     } else if (frame.type === TERMINAL_FRAME_TYPE.control) {
+      let control: unknown;
       try {
-        callbacks.onControl?.(JSON.parse(decoder.decode(frame.payload)) as Record<string, unknown>);
+        control = JSON.parse(decoder.decode(frame.payload));
       } catch {
-        // Ignore malformed control metadata.
+        return;
       }
+      if (!control || typeof control !== "object" || Array.isArray(control)) return;
+      const metadata = control as Record<string, unknown>;
+      if (metadata.type === "error" && metadata.phase === "launch") {
+        callbacks.onLaunchError?.(terminalLaunchErrorMessage(metadata.reason));
+      }
+      callbacks.onControl?.(metadata);
     }
   };
   ws.onclose = () => callbacks.onClose?.();
@@ -108,6 +117,7 @@ export function attachBinaryTerminalToSurface(
 ): BinaryTerminalTransportHandle {
   return connectBinaryTerminalStream(url, {
     ...callbacks,
+    onLaunchError: callbacks?.onLaunchError ?? ((message) => surface.write(`\r\n${message}\r\n`)),
     onOutputBytes: (bytes, _offset, isSnapshot) => {
       if (isSnapshot) {
         surface.resetAndWrite(bytes);
