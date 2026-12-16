@@ -330,7 +330,7 @@ export function usePreparePullRequestThreadAction(scope: SourceControlActionScop
         Cause.fail(
           new Error(
             m(
-              msg`Review and initialize the required submodules in ${path}, then retry the checkout.`,
+              msg`Setup was skipped on this attempt. Review and initialize the required submodules in ${path}, then retry the checkout. An unchanged checkout skips automatic setup. Complete any remaining approved setup manually before launch.`,
             ),
           ),
         ),

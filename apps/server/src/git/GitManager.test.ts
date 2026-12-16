@@ -4982,6 +4982,11 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         if (scenario === "disabled") {
           expect(setups).toEqual([path]);
           expect(prepared.submodulesDeferred).toBeUndefined();
+          // A retry must not run setup twice on a checkout that already received it.
+          const reused = yield* workflow.preparePullRequestThread(input);
+          expect(reused.worktreePath).toBe(path);
+          expect(reused.submodulesDeferred).toBeUndefined();
+          expect(setups).toEqual([path]);
           return;
         }
         expect(setups).toEqual([]);
@@ -4999,6 +5004,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         expect(ready.worktreePath).toBe(path);
         expect(ready.isOnPullRequestHead).toBe(true);
         expect(ready.submodulesDeferred).toBeUndefined();
+        // Readiness alone grants no permission to run the setup skipped at creation.
         expect(setups).toEqual([]);
       }),
   );

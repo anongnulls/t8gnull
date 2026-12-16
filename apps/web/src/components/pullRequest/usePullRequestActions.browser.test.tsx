@@ -355,9 +355,13 @@ it("holds the review task and waiting send until required submodules are ready",
     await prepared.promise;
   });
   expect(await waitingSend).toBe(false);
-  await expect
-    .element(screen.getByText(/review and initialize.*submodules.*repo-worktrees.*retry/i))
-    .toBeVisible();
+  const warning = screen.getByText(/review and initialize.*submodules.*repo-worktrees.*retry/i);
+  await expect.element(warning).toBeVisible();
+  expect(warning.element().textContent).toContain("Setup was skipped");
+  expect(warning.element().textContent).toContain(
+    "remaining approved setup manually before launch",
+  );
+  expect(warning.element().textContent).toContain("An unchanged checkout skips automatic setup");
   expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt).toBe(
     "Keep this draft",
   );
