@@ -1,7 +1,10 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Need O_NOFOLLOW, O_NONBLOCK and nanosecond file identity checks.
+import * as NodeFS from "node:fs";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 
 // Approval to run a project's setup script does not approve any of Git's commands.
@@ -199,6 +202,102 @@ export const checkoutSnapshot = Effect.fn("checkoutSnapshot")(function* (
   };
 });
 
+// Read the file we checked. Reject replacements and edits during the read,
+// including a last-component symlink or FIFO substituted before open.
+async function stableRead<T>(
+  file: string,
+  read: (handle: NodeFS.promises.FileHandle) => Promise<T>,
+) {
+  const initial = await NodeFS.promises.lstat(file, { bigint: true });
+  if (!initial.isFile()) throw new Error("Expected a regular checkout file");
+  const handle = await NodeFS.promises.open(
+    file,
+    NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+  );
+  try {
+    const matches = (info: typeof initial) =>
+      info.dev === initial.dev &&
+      info.ino === initial.ino &&
+      info.size === initial.size &&
+      info.mtimeNs === initial.mtimeNs &&
+      info.ctimeNs === initial.ctimeNs;
+    if (!matches(await handle.stat({ bigint: true }))) throw new Error("Checkout file replaced");
+    const result = await read(handle);
+    if (!matches(await NodeFS.promises.lstat(file, { bigint: true })))
+      throw new Error("Checkout file changed");
+    return result;
+  } finally {
+    await handle.close();
+  }
+}
+
+const sameContents = (trial: string, live: string) =>
+  stableRead(trial, (expected) =>
+    stableRead(live, async (current) => {
+      const buffer = Buffer.alloc(64 * 1024);
+      const stream = expected.createReadStream({ autoClose: false, highWaterMark: buffer.length });
+      for await (const chunk of stream) {
+        const { bytesRead } = await current.read(buffer, 0, chunk.length);
+        if (bytesRead !== chunk.length || !buffer.subarray(0, bytesRead).equals(chunk))
+          return false;
+      }
+      return (await current.read(buffer, 0, 1)).bytesRead === 0;
+    }),
+  );
+
+// Only changed paths are populated by the two-way trial. A clean file can
+// contain smudged bytes which a command-free rollback cannot reproduce.
+export async function rollbackMatches(
+  path: Path.Path,
+  trial: string,
+  live: string,
+): Promise<boolean> {
+  for (const entry of await NodeFS.promises.readdir(trial, { withFileTypes: true })) {
+    if (entry.name.includes("\uFFFD")) return false;
+    const restored = path.join(trial, entry.name);
+    const original = path.join(live, entry.name);
+    const info = await NodeFS.promises.lstat(original);
+    if (entry.isDirectory()) {
+      if (!info.isDirectory() || !(await rollbackMatches(path, restored, original))) return false;
+    } else if (entry.isSymbolicLink()) {
+      if (!info.isSymbolicLink()) return false;
+      const link = await NodeFS.promises.readlink(restored, { encoding: "buffer" });
+      if (!link.equals(await NodeFS.promises.readlink(original, { encoding: "buffer" })))
+        return false;
+    } else if (!entry.isFile() || !info.isFile() || !(await sameContents(restored, original)))
+      return false;
+  }
+  return true;
+}
+
+// Git strips a UTF-8 BOM at the start of each file, before concatenation
+// or conversion to an attribute tree blob. Stream even ignored files to avoid
+// allocating the size of an arbitrary working-tree file.
+const copyAttributes = (source: string, destination: string, flag: "a" | "w") =>
+  Effect.tryPromise({
+    try: () =>
+      stableRead(source, async (handle) => {
+        const prefix = Buffer.alloc(3);
+        const { bytesRead } = await handle.read(prefix);
+        const output = await NodeFS.promises.open(destination, flag);
+        try {
+          if (prefix[0] !== 0xef || prefix[1] !== 0xbb || prefix[2] !== 0xbf)
+            await output.writeFile(prefix.subarray(0, bytesRead));
+          for await (const chunk of handle.createReadStream({ autoClose: false }))
+            await output.writeFile(chunk);
+        } finally {
+          await output.close();
+        }
+      }),
+    catch: (cause) =>
+      PlatformError.systemError({
+        _tag: "Unknown",
+        module: "FileSystem",
+        method: "copyAttributes",
+        cause,
+      }),
+  });
+
 // Give the trial and the live move the same immutable attribute sources. The
 // tracked rules come from each destination commit. Untracked rules are private
 // blobs in a temporary object store and are never added to the user's index.
@@ -213,20 +312,27 @@ export const checkoutAttributes = Effect.fn("checkoutAttributes")(function* (
   env: NodeJS.ProcessEnv & { GIT_DIR: string; GIT_WORK_TREE: string },
   from: string,
   to: string,
+  systemAttributesDisabled: boolean,
 ) {
   const global = path.join(env.GIT_DIR, "global-attributes");
   yield* fs.writeFileString(global, "");
   for (const key of ["GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"]) {
     const resolved = yield* probe(["var", key]);
-    if (resolved.exitCode === 1 && !resolved.stdout) continue;
+    if (
+      (key === "GIT_ATTR_GLOBAL" || systemAttributesDisabled) &&
+      resolved.exitCode === 1 &&
+      !resolved.stdout &&
+      !resolved.stderr &&
+      !resolved.stdoutTruncated &&
+      !resolved.stderrTruncated
+    )
+      continue;
     const file = resolved.stdout.replace(/\n$/, "");
     if (resolved.exitCode !== 0 || resolved.stdoutTruncated || !file || /[\r\n\uFFFD]/.test(file))
       return null;
     const source = path.resolve(env.GIT_WORK_TREE, file);
     if (source === "/dev/null" || !(yield* fs.exists(source))) continue;
-    if ((yield* fs.stat(source)).type !== "File") return null;
-    const contents = yield* fs.readFile(source);
-    yield* fs.writeFile(global, contents, { flag: "a" });
+    yield* copyAttributes(yield* fs.realPath(source), global, "a");
     yield* fs.writeFileString(global, "\n", { flag: "a" });
   }
   settings.push("-c", `core.attributesfile=${global}`);
@@ -257,10 +363,12 @@ export const checkoutAttributes = Effect.fn("checkoutAttributes")(function* (
       )
         continue;
     }
-    const info = yield* fs.stat(source);
     const real = yield* fs.realPath(source);
-    if (info.type !== "File" || real !== path.join(root, file)) return null;
-    const blob = yield* probe(["hash-object", "-w", "--no-filters", "--", source], env);
+    if (real !== path.join(root, file)) return null;
+    const copy = path.join(env.GIT_DIR, "local-attributes");
+    yield* copyAttributes(real, copy, "w");
+    if ((yield* fs.realPath(source)) !== real) return null;
+    const blob = yield* probe(["hash-object", "-w", "--no-filters", "--", copy], env);
     const oid = blob.stdout.trim();
     if (blob.exitCode !== 0 || blob.stdoutTruncated || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(oid))
       return null;

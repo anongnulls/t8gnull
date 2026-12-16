@@ -625,9 +625,36 @@ it.layer(
           assert.equal(yield* fs.readFileString(path.join(cwd, "user.txt")), "preserve");
           assert.equal(creations, 0);
           assert.equal(ptyAdapter.spawnInputs.length, 0);
-          expect(
-            yield* pendingSetup({ projectId: ProjectId.make("project-1"), worktreePath }),
-          ).toMatchObject({ worktreePath });
+          // Reconnecting doesn't need the unfinished checkout, even with an explicit cwd.
+          const running = yield* manager.open(openInput({ cwd: baseDir }));
+          for (const attach of [
+            { threadId: input.threadId, terminalId: input.terminalId },
+            input,
+          ]) {
+            const prepared = yield* prepareLaunch(attach);
+            const first = yield* manager
+              .attachOutputStream(prepared.input, "viewer")
+              .pipe(
+                Stream.provideService(TerminalManager.TerminalCwdRecovery, prepared.recover),
+                Stream.runHead,
+              );
+            expect(Option.getOrUndefined(first)).toMatchObject({
+              type: "snapshot",
+              snapshot: { pid: running.pid },
+            });
+          }
+          assert.equal((yield* launch.pipe(Effect.flip))._tag, "TerminalCwdStatError");
+          assert.equal(ptyAdapter.spawnInputs.length, 1);
+          assert.deepEqual(ptyAdapter.processes[0]?.killSignals, []);
+          const thread = { projectId: ProjectId.make("project-1"), worktreePath };
+          expect(yield* pendingSetup(thread)).toBeUndefined();
+          yield* fs.writeFileString(path.join(admin, "index"), "");
+          expect(yield* pendingSetup(thread)).toMatchObject({ worktreePath });
+          // A replacement may reuse both the checkout path and Git's admin directory name.
+          yield* fs.rename(worktreePath, worktreePath + ".saved");
+          yield* fs.makeDirectory(worktreePath);
+          yield* fs.writeFileString(path.join(cwd, ".git"), `gitdir: ${admin}\n`);
+          expect(yield* pendingSetup(thread)).toBeUndefined();
           return;
         }
         if (location === "unmanaged" || location === "no-worktree") {
@@ -648,7 +675,7 @@ it.layer(
       }),
   );
 
-  it.effect.each(["open", "attach"] as const)(
+  it.effect.each(["open", "attach", "stream"] as const)(
     "checks an unfinished child repository before terminal %s",
     (method) =>
       Effect.gen(function* () {
@@ -677,47 +704,68 @@ it.layer(
             }),
           restore: () => Effect.void,
         });
-        const prepare = yield* makePrepareTerminalLaunch(() =>
-          Effect.succeed({
-            id: ThreadId.make("thread-1"),
-            projectId,
-            worktreePath,
-            branch: "feature",
-          }),
-        ).pipe(
+        const { prepare, restore } = yield* Effect.all({
+          prepare: makePrepareTerminalLaunch(() =>
+            Effect.succeed({
+              id: ThreadId.make("thread-1"),
+              projectId,
+              worktreePath,
+              branch: "feature",
+            }),
+          ),
+          restore: ThreadWorktreeRestore,
+        }).pipe(
           Effect.provide(
             layerThreadWorktreeRestore.pipe(
               Layer.provideMerge(
                 Layer.mergeAll(
                   folders,
                   ServerSettings.layerTest(),
-                  Layer.mock(ProjectService.ProjectService)({}),
+                  Layer.mock(ProjectService.ProjectService)({
+                    getById: () => Effect.succeedSome({ workspaceRoot: baseDir } as never),
+                  }),
                   Layer.mock(GitWorkflowService.GitWorkflowService)({}),
                 ),
               ),
             ),
           ),
         );
-        const launch = prepare(openInput({ cwd, worktreePath })).pipe(
-          Effect.flatMap(({ input, recover }) =>
-            (method === "attach"
-              ? manager.attachStream(input, () => Effect.void).pipe(Effect.asVoid)
-              : manager.open(input).pipe(Effect.asVoid)
-            ).pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, recover)),
-          ),
-        );
+        const launch = (target: string) =>
+          prepare(openInput({ cwd: target, worktreePath })).pipe(
+            Effect.flatMap(({ input, recover }) =>
+              (method === "stream"
+                ? manager.attachOutputStream(input, "viewer").pipe(Stream.runHead, Effect.asVoid)
+                : method === "attach"
+                  ? manager.attachStream(input, () => Effect.void).pipe(Effect.asVoid)
+                  : manager.open(input).pipe(Effect.asVoid)
+              ).pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, recover)),
+            ),
+          );
         const sibling = path.join(worktreePath, "sibling");
         yield* fs.makeDirectory(sibling);
-        assert.equal(
-          (yield* prepare(openInput({ cwd: sibling, worktreePath }))).input.cwd,
-          sibling,
-        );
-        assert.equal((yield* launch.pipe(Effect.flip))._tag, "TerminalCwdStatError");
+        const alias = path.join(worktreePath, "alias");
+        yield* fs.symlink(child, alias);
+        const aliased = path.join(alias, path.relative(child, cwd));
+        for (const target of [cwd, aliased]) {
+          assert.equal((yield* launch(target).pipe(Effect.flip))._tag, "TerminalCwdStatError");
+        }
         assert.equal(ptyAdapter.spawnInputs.length, 0);
         assert.equal(yield* fs.readFileString(path.join(child, "user.txt")), "preserve");
-        yield* fs.writeFileString(path.join(admin, "index"), "");
-        yield* launch;
+        yield* launch(sibling);
         assert.equal(ptyAdapter.spawnInputs.length, 1);
+        yield* fs.writeFileString(path.join(admin, "index"), "");
+        const thread = { projectId, worktreePath };
+        expect(yield* restore.pendingSetup(thread)).toMatchObject({ worktreePath });
+        yield* fs.rename(child, child + ".saved");
+        yield* fs.makeDirectory(cwd, { recursive: true });
+        yield* fs.writeFileString(path.join(child, ".git"), `gitdir: ${admin}\n`);
+        expect(yield* restore.pendingSetup(thread)).toBeUndefined();
+        let setups = 0;
+        yield* restore.runSetupOnce(
+          worktreePath,
+          Effect.sync(() => setups++),
+        );
+        assert.equal(setups, 0);
       }),
   );
 

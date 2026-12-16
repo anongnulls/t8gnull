@@ -62,6 +62,7 @@ import {
   checkoutOverrides,
   checkoutSnapshot,
   checkoutAttributes,
+  rollbackMatches,
   threadTransport,
   pinnedRemoteSettings,
   remoteSettingsPattern,
@@ -1620,6 +1621,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           },
           from,
           to,
+          // git var exits 1 with no output when system attributes are disabled.
+          /^(true|yes|on|[1-9]\d*)$/i.test(env.GIT_ATTR_NOSYSTEM ?? ""),
         ).pipe(Effect.mapError(unsafe));
         if (!attributes) return yield* unsafe();
         const args = (source: string, a: string, b: string) => [
@@ -1637,6 +1640,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         // the branch can still fail, so rehearse its restoration before mutation.
         const rollback = yield* probe(reverse, trialEnv);
         if (rollback.exitCode !== 0) return yield* unsafe();
+        const reversible = yield* Effect.tryPromise({
+          try: () => rollbackMatches(path, staging, input.cwd),
+          catch: unsafe,
+        });
+        if (!reversible)
+          return yield* new GitCommandError({
+            ...gitCommandContext(input),
+            detail:
+              "Automatic refresh stopped because Git could not restore the original files without filters. Refresh the checkout manually.",
+          });
         // Keep the private Git metadata, but free the trial files before updating the checkout.
         yield* fileSystem.remove(staging, { recursive: true }).pipe(Effect.mapError(unsafe));
         yield* fileSystem.remove(trialEnv.GIT_INDEX_FILE).pipe(Effect.mapError(unsafe));
@@ -9405,6 +9418,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         return { headCommit, moved: false, onTarget: false };
       }
 
+      if ((yield* PreparingThread) && !(yield* gitAtLeast(input.cwd, 42))) {
+        return yield* new GitCommandError({
+          operation: "GitVcsDriver.refreshCheckedOutBranch.version",
+          command: "git version",
+          cwd: input.cwd,
+          detail:
+            "Automatic thread refresh requires Git 2.42 or later to locate system and global attributes.",
+        });
+      }
       const lockFailed = (cause: unknown) =>
         new GitCommandError({
           operation: "GitVcsDriver.refreshCheckedOutBranch.lockIndex",

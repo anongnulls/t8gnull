@@ -323,6 +323,14 @@ it.each([
   expect(harness.createWorktree).toHaveBeenCalledTimes(input.recreated ? 1 : 0);
 });
 
+const registrationStat = (ino = 1n) =>
+  Effect.succeed({
+    dev: 1n,
+    ino: Option.some(ino),
+    birthtime: Option.none(),
+    type: "Directory",
+  });
+
 const restoreLeaseExists = vi.fn(() => Effect.succeed(false));
 const restoreLeaseCreateWorktree = vi.fn(() => Effect.succeed({} as never));
 const restoreLeaseFiles = new Set<string>();
@@ -333,6 +341,7 @@ const layerRestoreLeaseTest = () =>
       Layer.mergeAll(
         layerNoTaskFolders,
         Layer.succeed(FileSystem.FileSystem, {
+          stat: () => registrationStat(),
           exists: (target: string) =>
             restoreLeaseFiles.has(target) ? Effect.succeed(true) : restoreLeaseExists(),
           realPath: (target: string) => Effect.succeed(normalize(target)),
@@ -408,6 +417,7 @@ effectIt.effect(
       };
       const admin = "/tmp/provider-turn-start-project/.git/worktrees/feature-restore";
       const files = new Set([worktreePath, worktreePath + "/.git"]);
+      let registration = 1n;
       const rebuild = () =>
         ThreadWorktreeRestore.pipe(
           Effect.provide(
@@ -417,6 +427,7 @@ effectIt.effect(
                   layerNoTaskFolders,
                   layerWorktreeLocation(),
                   Layer.succeed(FileSystem.FileSystem, {
+                    stat: () => registrationStat(registration),
                     exists: (target: string) => Effect.succeed(files.has(target)),
                     realPath: (target: string) => Effect.succeed(normalize(target)),
                     readDirectory: () => Effect.succeed([".git", "user.txt"]),
@@ -446,10 +457,28 @@ effectIt.effect(
       expect((yield* first.restore(thread).pipe(Effect.flip)).message).toContain("incomplete");
       // Manual recovery after an interrupted checkout must still hand off setup.
       files.add(admin + "/index");
+      // Reusing the same Git paths for another checkout must not transfer its setup.
+      registration = 2n;
+      const replacement = yield* rebuild();
+      yield* replacement.restore(thread);
+      expect(yield* replacement.pendingSetup(thread)).toBeUndefined();
+      registration = 1n;
       const resumed = yield* rebuild();
       yield* resumed.restore(thread);
       expect(yield* resumed.pendingSetup(thread)).toMatchObject({ worktreePath });
+      // Completion of the old setup cannot clear a new registration's marker.
+      yield* resumed.runSetupOnce(
+        worktreePath,
+        Effect.gen(function* () {
+          registration = 2n;
+          yield* resumed.markSetupPending(worktreePath);
+          yield* resumed.setupDone(worktreePath);
+        }),
+      );
+      expect(yield* resumed.pendingSetup(thread)).toMatchObject({ worktreePath });
       yield* resumed.setupDone(worktreePath);
+      registration = 1n;
+      expect(yield* resumed.pendingSetup(thread)).toBeUndefined();
       files.add(admin + "/t3-submodules-pending");
       yield* resumed.restore(thread);
       expect(files.has(admin + "/t3-submodules-manual")).toBe(true);
@@ -501,6 +530,7 @@ effectIt.effect("hands a checkout left by a failed recreate to the next restore 
           Layer.mergeAll(
             layerNoTaskFolders,
             Layer.succeed(FileSystem.FileSystem, {
+              stat: () => registrationStat(),
               exists: (target: string) =>
                 Effect.sync(() =>
                   target.startsWith(worktreePath) ? checkedOut : pendingSetupMarkers.has(target),

@@ -206,9 +206,19 @@ class TerminalProcessSignalError extends Schema.TaggedError<TerminalProcessSigna
   }
 }
 
+interface TerminalWorkspace {
+  readonly worktreePath: string;
+  readonly onMissing: (
+    error: TerminalCwdNotFoundError,
+  ) => Effect.Effect<void, TerminalCwdNotFoundError>;
+  readonly ensureReady: Effect.Effect<void, TerminalCwdStatError>;
+}
+
+// Resolve the workspace only when a request enters the open/restart path.
+// Both callbacks run under its workspace lease.
 export class TerminalCwdRecovery extends Context.Reference<
-  (error: TerminalCwdNotFoundError) => Effect.Effect<void, TerminalCwdNotFoundError>
->("t3/terminal/TerminalCwdRecovery", { defaultValue: () => (error) => Effect.fail(error) }) {}
+  Effect.Effect<TerminalWorkspace | undefined, TerminalCwdStatError>
+>("t3/terminal/TerminalCwdRecovery", { defaultValue: () => Effect.undefined }) {}
 
 export class TerminalManager extends Context.Service<
   TerminalManager,
@@ -3094,7 +3104,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     );
   });
 
-  const assertValidCwd = Effect.fn("terminal.assertValidCwd")(function* (cwd: string) {
+  const assertValidCwd = Effect.fn("terminal.assertValidCwd")(function* (
+    cwd: string,
+    workspace: TerminalWorkspace | undefined,
+  ) {
     const stat = fileSystem.stat(cwd).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>
@@ -3106,14 +3119,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const stats = yield* stat.pipe(
       Effect.catchTags({
         TerminalCwdNotFoundError: (error) =>
-          Effect.flatMap(TerminalCwdRecovery, (recover) =>
-            recover(error).pipe(Effect.andThen(stat)),
-          ),
+          workspace ? workspace.onMissing(error).pipe(Effect.andThen(stat)) : Effect.fail(error),
       }),
     );
     if (stats.type !== "Directory") {
       return yield* new TerminalCwdNotDirectoryError({ cwd });
     }
+    if (workspace) yield* workspace.ensureReady;
   });
 
   const getSession = Effect.fn("terminal.getSession")(function* (
@@ -3901,9 +3913,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
   const openWithWorkspaceLease = Effect.fn("terminal.openLocked")(function* (
     requestedInput: TerminalOpenInput & LaunchEnvironmentUnset,
+    workspace: TerminalWorkspace | undefined,
   ) {
     const terminalId = requestedInput.terminalId;
-    yield* assertValidCwd(requestedInput.cwd);
 
     const sessionKey = toSessionKey(requestedInput.threadId, terminalId);
     const input = withSharedGrid(sessionKey, requestedInput);
@@ -3922,6 +3934,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         }),
     );
     if (!existing) {
+      yield* assertValidCwd(input.cwd, workspace);
       yield* flushPersist(input.threadId, terminalId);
       const inherited = yield* readHistory(input.threadId, terminalId);
       const history = new BoundedTerminalHistory(
@@ -4000,7 +4013,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     }
 
     const liveSession = existing;
-    if (input.stopOnSettle !== undefined) liveSession.stopOnSettle = input.stopOnSettle;
     const nextRuntimeEnv = normalizedRuntimeEnv(input.env);
     const nextRuntimeUnsetEnv = normalizedRuntimeUnsetEnv(input.unsetEnv, platform);
     const currentRuntimeEnv = liveSession.runtimeEnv;
@@ -4016,6 +4028,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       runtimeEnvChanged ||
       liveSession.worktreePath !== nextWorktreePath;
 
+    if (launchContextChanged || !liveSession.process) yield* assertValidCwd(input.cwd, workspace);
+    if (input.stopOnSettle !== undefined) liveSession.stopOnSettle = input.stopOnSettle;
     if (launchContextChanged) {
       yield* stopProcess(liveSession);
       liveSession.cwd = input.cwd;
@@ -4067,12 +4081,17 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     input: TerminalOpenInput & LaunchEnvironmentUnset,
     supportsSnapshotSequenceState?: boolean,
   ) =>
-    withWorkspaceLease(
-      path.resolve(input.worktreePath ?? input.cwd),
-      openWithWorkspaceLease(input).pipe(
-        Effect.scoped,
-        Effect.map((session) => snapshot(session, supportsSnapshotSequenceState)),
-      ),
+    Effect.flatMap(TerminalCwdRecovery, (resolve) =>
+      Effect.flatMap(resolve, (workspace) => {
+        const launch = workspace ? { ...input, worktreePath: workspace.worktreePath } : input;
+        return withWorkspaceLease(
+          path.resolve(launch.worktreePath ?? launch.cwd),
+          openWithWorkspaceLease(launch, workspace).pipe(
+            Effect.scoped,
+            Effect.map((session) => snapshot(session, supportsSnapshotSequenceState)),
+          ),
+        );
+      }),
     );
 
   const open: TerminalManager["Service"]["open"] = (input, options) =>

@@ -1662,8 +1662,45 @@ describe("pullCurrentBranch", () => {
     ).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("reports the Git attribute lookup requirement before rehearsing a refresh", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* writeTextFile(cwd, "asset", "new");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "target"]);
+        const targetCommit = yield* git(cwd, ["rev-parse", "HEAD"]);
+        yield* git(cwd, ["reset", "--hard", "HEAD^"]);
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        let rehearsal = false;
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (ChildProcess.isStandardCommand(command)) {
+              if (command.args.includes("version"))
+                return makeSuccessfulHandle("git version 2.41.0\n");
+              if (command.args.includes("read-tree")) rehearsal = true;
+            }
+            return yield* delegate.spawn(command);
+          }),
+        );
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const error = yield* driver
+          .refreshCheckedOutBranch({ cwd, targetCommit })
+          .pipe(Effect.provideService(PreparingThread, true), Effect.flip);
+        assert.include(error.detail, "Git 2.42");
+        assert.isFalse(rehearsal);
+        assert.isFalse(NodeFS.existsSync(NodePath.join(cwd, "asset")));
+        assert.isTrue((yield* driver.refreshCheckedOutBranch({ cwd, targetCommit })).moved);
+      }),
+    ).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect.each([
     "unmodified filter",
+    "optional rollback",
     "retention failure",
     "rollback refusal",
     "ref-lock rollback",
@@ -1673,15 +1710,16 @@ describe("pullCurrentBranch", () => {
       const fs = yield* FileSystem.FileSystem;
       const cwd = yield* makeTmpDir();
       yield* initRepoWithCommit(cwd);
-      yield* git(cwd, ["config", "filter.test.required", "true"]);
-      yield* git(cwd, ["config", "filter.test.smudge", "cat"]);
-      yield* git(cwd, ["config", "filter.test.clean", "cat"]);
+      const optional = scenario === "optional rollback";
+      yield* git(cwd, ["config", "filter.test.required", String(!optional)]);
+      yield* git(cwd, ["config", "filter.test.smudge", optional ? "sed s/STORE/WORK/" : "cat"]);
+      yield* git(cwd, ["config", "filter.test.clean", optional ? "sed s/WORK/STORE/" : "cat"]);
       yield* writeTextFile(
         cwd,
         ".gitattributes",
         scenario === "retention failure" ? "" : "asset filter=test\n",
       );
-      yield* writeTextFile(cwd, "asset", "preserve");
+      yield* writeTextFile(cwd, "asset", optional ? "WORK" : "preserve");
       yield* writeTextFile(cwd, "plain", "original");
       yield* git(cwd, ["add", "."]);
       yield* git(cwd, ["commit", "-m", "original"]);
@@ -1689,7 +1727,7 @@ describe("pullCurrentBranch", () => {
       if (scenario === "retention failure") {
         yield* git(cwd, ["checkout", "--detach", "HEAD^"]);
         yield* git(cwd, ["update-ref", "refs/t8gnull/pre-refresh/child", "HEAD"]);
-      } else if (scenario === "rollback refusal") {
+      } else if (optional || scenario === "rollback refusal") {
         yield* git(cwd, ["rm", "asset"]);
       }
       yield* writeTextFile(cwd, "plain", "updated");
@@ -1697,20 +1735,29 @@ describe("pullCurrentBranch", () => {
       yield* git(cwd, ["commit", "-m", "updated"]);
       const targetCommit = yield* git(cwd, ["rev-parse", "HEAD"]);
       yield* git(cwd, ["checkout", "--detach", original]);
+      if (optional) {
+        assert.equal(yield* fs.readFileString(cwd + "/asset"), "WORK");
+        assert.equal(yield* git(cwd, ["show", "HEAD:asset"]), "STORE");
+      }
       // Keep the clean old file non-racy so the status check needs no conversion.
       NodeFS.utimesSync(NodePath.join(cwd, "asset"), 1, 1);
       yield* git(cwd, ["update-index", "--refresh"]);
       const refresh = driver
         .refreshCheckedOutBranch({ cwd, targetCommit, resetWhenHeadCommit: original })
         .pipe(Effect.provideService(PreparingThread, true));
-      if (scenario === "rollback refusal" || scenario === "ref-lock rollback") {
+      if (!gitAtLeast(42)) {
+        assert.include((yield* refresh.pipe(Effect.flip)).detail, "Git 2.42");
+        return;
+      }
+      if (optional || scenario === "rollback refusal" || scenario === "ref-lock rollback") {
         const lock = NodePath.join(cwd, ".git", "HEAD.lock");
         NodeFS.writeFileSync(lock, "");
         const error = yield* refresh.pipe(Effect.flip);
+        if (optional) assert.equal(yield* fs.readFileString(cwd + "/asset"), "WORK");
         assert.equal(yield* fs.readFileString(cwd + "/plain"), "original");
         assert.equal(
           error.operation,
-          scenario === "rollback refusal"
+          optional || scenario === "rollback refusal"
             ? "GitVcsDriver.refreshCheckedOutBranch.move"
             : "GitVcsDriver.refreshCheckedOutBranch.moveRef",
         );
@@ -1725,13 +1772,17 @@ describe("pullCurrentBranch", () => {
         assert.isTrue((yield* refresh).moved);
         assert.equal(yield* fs.readFileString(cwd + "/plain"), "updated");
       }
-      assert.equal(yield* fs.readFileString(cwd + "/asset"), "preserve");
+      assert.equal(yield* fs.readFileString(cwd + "/asset"), optional ? "WORK" : "preserve");
       assert.equal(yield* git(cwd, ["status", "--porcelain"]), "");
     }).pipe(Effect.provide(layerTest)),
   );
 
   it.effect.each([
     "irrelevant case",
+    "global BOM",
+    "ignored BOM",
+    "system failure",
+    "attribute replacement",
     "rehearsed conversion",
     "configured conversion",
     "rollback rehearsal",
@@ -1742,8 +1793,15 @@ describe("pullCurrentBranch", () => {
         yield* initRepoWithCommit(cwd);
         yield* writeTextFile(cwd, ".gitignore", ".gitattributes\n.GITATTRIBUTES\n");
         yield* writeTextFile(cwd, "a.txt", "before");
+        const large = Buffer.alloc(150_000, 0x81);
+        if (scenario === "rollback rehearsal") {
+          yield* writeTextFile(cwd, "nested/file", "");
+          NodeFS.writeFileSync(NodePath.join(cwd, "nested/file"), large);
+          if (symlinksSupported) NodeFS.symlinkSync("../a.txt", NodePath.join(cwd, "nested/link"));
+        }
         yield* git(cwd, ["add", "."]);
         yield* git(cwd, ["commit", "-m", "original"]);
+        if (scenario === "rollback rehearsal") yield* git(cwd, ["rm", "-r", "nested"]);
         yield* writeTextFile(cwd, "a.txt", "after");
         yield* writeTextFile(cwd, "z.txt", "new");
         yield* git(cwd, ["add", "."]);
@@ -1752,14 +1810,17 @@ describe("pullCurrentBranch", () => {
         yield* git(cwd, ["reset", "--hard", "HEAD^"]);
         const original = yield* git(cwd, ["rev-parse", "HEAD"]);
         const attributes =
-          scenario === "configured conversion"
+          scenario === "configured conversion" || scenario === "global BOM"
             ? NodePath.join(cwd, ".git", "conversion-rules")
             : NodePath.join(cwd, ".gitattributes");
-        if (scenario === "configured conversion")
+        if (scenario === "configured conversion" || scenario === "global BOM")
           yield* git(cwd, ["config", "core.attributesfile", attributes]);
         if (scenario === "irrelevant case") {
           if (!symlinksSupported) return;
           NodeFS.symlinkSync("a.txt", NodePath.join(cwd, ".GITATTRIBUTES"));
+        } else if (scenario.endsWith("BOM")) {
+          NodeFS.writeFileSync(attributes, "\uFEFFz.txt filter=test\n");
+          NodeFS.writeFileSync(NodePath.join(cwd, ".git", "system-rules"), "z.txt -filter\n");
         } else {
           NodeFS.writeFileSync(attributes, "unrelated filter=test\n");
         }
@@ -1771,6 +1832,15 @@ describe("pullCurrentBranch", () => {
         const spawner = ChildProcessSpawner.make((command) =>
           Effect.gen(function* () {
             if (ChildProcess.isStandardCommand(command)) {
+              if (command.args.includes("GIT_ATTR_SYSTEM")) {
+                if (scenario === "system failure")
+                  return makeFailedHandle("cannot resolve system attributes");
+                if (scenario.endsWith("BOM"))
+                  return makeSuccessfulHandle(NodePath.join(cwd, ".git", "system-rules") + "\n");
+              }
+              if (scenario === "attribute replacement" && command.args.includes("hash-object")) {
+                NodeFS.writeFileSync(attributes, "z.txt filter=test\n");
+              }
               const index = String(command.options.env?.GIT_INDEX_FILE ?? "");
               if (command.args.includes("read-tree") && index.endsWith("index.lock")) {
                 liveMoves++;
@@ -1803,7 +1873,15 @@ describe("pullCurrentBranch", () => {
         const refresh = driver
           .refreshCheckedOutBranch({ cwd, targetCommit })
           .pipe(Effect.provideService(PreparingThread, true));
-        if (scenario === "irrelevant case" && NodeFS.existsSync(attributes)) {
+        if (!gitAtLeast(42)) {
+          assert.include((yield* refresh.pipe(Effect.flip)).detail, "Git 2.42");
+          return;
+        }
+        if (scenario.endsWith("BOM") || scenario === "system failure") {
+          yield* refresh.pipe(Effect.flip);
+          assert.equal(liveMoves, 0);
+          assert.equal(NodeFS.readFileSync(NodePath.join(cwd, "a.txt"), "utf8"), "before");
+        } else if (scenario === "irrelevant case" && NodeFS.existsSync(attributes)) {
           // The alias is a reachable symlink on case-insensitive filesystems.
           yield* refresh.pipe(Effect.flip);
           assert.equal(liveMoves, 0);
@@ -1813,12 +1891,17 @@ describe("pullCurrentBranch", () => {
           assert.isFalse(NodeFS.existsSync(NodePath.join(cwd, "z.txt")));
           assert.equal(yield* git(cwd, ["rev-parse", "HEAD"]), original);
           assert.equal(yield* git(cwd, ["status", "--porcelain"]), "");
+          assert.deepEqual(NodeFS.readFileSync(NodePath.join(cwd, "nested/file")), large);
+          if (symlinksSupported)
+            assert.equal(NodeFS.readlinkSync(NodePath.join(cwd, "nested/link")), "../a.txt");
           assert.isFalse(extraTrial);
           assert.equal(liveMoves, 2);
         } else {
           assert.isTrue((yield* refresh).moved);
           assert.equal(NodeFS.readFileSync(NodePath.join(cwd, "a.txt"), "utf8"), "after");
           assert.equal(NodeFS.readFileSync(NodePath.join(cwd, "z.txt"), "utf8"), "new");
+          if (scenario === "attribute replacement")
+            assert.equal(NodeFS.readFileSync(attributes, "utf8"), "z.txt filter=test\n");
           assert.equal(liveMoves, 1);
         }
       }),
@@ -1849,7 +1932,8 @@ describe("pullCurrentBranch", () => {
         const refresh = driver
           .refreshCheckedOutBranch({ cwd, targetCommit })
           .pipe(Effect.provideService(PreparingThread, true));
-        yield* refresh.pipe(Effect.flip);
+        const error = yield* refresh.pipe(Effect.flip);
+        if (!gitAtLeast(42)) return assert.include(error.detail, "Git 2.42");
         assert.equal(yield* fs.readFileString(cwd + "/a.txt"), "before");
         assert.equal(yield* git(cwd, ["rev-parse", "HEAD"]), originalCommit);
         assert.equal(yield* git(cwd, ["status", "--porcelain"]), "");
@@ -1879,7 +1963,8 @@ describe("pullCurrentBranch", () => {
       const refresh = driver
         .refreshCheckedOutBranch({ cwd, targetCommit })
         .pipe(Effect.provideService(PreparingThread, true));
-      yield* refresh.pipe(Effect.flip);
+      const error = yield* refresh.pipe(Effect.flip);
+      if (!gitAtLeast(42)) return assert.include(error.detail, "Git 2.42");
       assert.equal(yield* fs.readFileString(cwd + "/a.txt"), "before");
       assert.equal(yield* fs.readFileString(cwd + "/z.bin"), "before");
       assert.equal(yield* git(cwd, ["rev-parse", "HEAD"]), originalCommit);

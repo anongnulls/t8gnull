@@ -1100,7 +1100,6 @@ export const layer: Layer.Layer<
                   }
                   yield* worktreeRestore.setupDone(worktreePath);
                 }),
-                { recreated: recreateResult.success !== undefined },
               ),
             );
             if (setupResult._tag === "Failure") {

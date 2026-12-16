@@ -4785,6 +4785,10 @@ export const layer = Layer.unwrap(
             const encodeJsonControl = (payload: unknown): string =>
               encodeTerminalBinaryControlJson(payload);
             const sendBinaryStream = terminalManager.attachOutputStream(attachInput, viewerId).pipe(
+              Stream.provideService(
+                TerminalManager.TerminalCwdRecovery,
+                preparedAttach.value.recover,
+              ),
               Stream.runForEach((event) => {
                 if (event.type === "output") {
                   return writer
