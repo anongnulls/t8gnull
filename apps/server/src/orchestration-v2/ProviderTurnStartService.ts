@@ -1,5 +1,6 @@
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
+import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
@@ -441,6 +442,43 @@ export const layer: Layer.Layer<
       worktreeRestore.markSetupPending,
     );
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+
+    // The setup decision at an MCP handoff is one-time and cannot be reconstructed
+    // from today's access level. Do not infer approval from a repaired registration.
+    const mayRepeatSetup = Effect.fn("ProviderTurnStartService.mayRepeatSetup")(function* (
+      threadId: ThreadId,
+      worktreePath: string,
+    ) {
+      const origins = yield* projectionStore.getWorktreeSetupOrigins(threadId);
+      const key = normalizeProjectPathForComparison(worktreePath);
+      if (
+        !origins.some(
+          (origin) =>
+            !origin.handoff && normalizeProjectPathForComparison(origin.worktreePath) === key,
+        )
+      )
+        return false;
+      const handoffs = origins.filter((origin) => origin.handoff);
+      if (handoffs.length === 0) return true;
+      if (handoffs.some((origin) => normalizeProjectPathForComparison(origin.worktreePath) === key))
+        return false;
+      // A shared thread may use the real spelling of a symlinked worktrees directory.
+      // The generated checkout leaf stays the same. Avoid touching unrelated paths.
+      const current = yield* fileSystem.realPath(worktreePath);
+      const leaf = (target: string) => path.basename(target).normalize().toLowerCase();
+      for (const origin of handoffs) {
+        if (leaf(origin.worktreePath) !== leaf(current)) continue;
+        const actual = yield* fileSystem
+          .realPath(origin.worktreePath)
+          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+        if (
+          actual &&
+          normalizeProjectPathForComparison(actual) === normalizeProjectPathForComparison(current)
+        )
+          return false;
+      }
+      return true;
+    });
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -1082,10 +1120,18 @@ export const layer: Layer.Layer<
           worktreeSetup: Effect.gen(function* () {
             const setupResult = yield* Effect.result(
               requireWorktreeSubmodules(taskFolders, worktreePath, project.workspaceRoot).pipe(
-                Effect.andThen(
+                Effect.andThen(mayRepeatSetup(projection.thread.id, worktreePath)),
+                Effect.flatMap((permitted) =>
                   worktreeRestore.runSetupOnce(
                     worktreePath,
                     Effect.gen(function* () {
+                      if (!permitted) {
+                        yield* Effect.logInfo(
+                          "Restored without repeating setup. Review any required project setup manually.",
+                          { worktreePath },
+                        );
+                        return yield* worktreeRestore.setupDone(worktreePath);
+                      }
                       const setup = yield* setupScripts.runForThread({
                         threadId: projection.thread.id,
                         projectId: project.id,

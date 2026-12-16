@@ -220,6 +220,7 @@ function startWithMissingWorktree(
             Effect.succeedSome({ workspaceRoot: "/tmp/provider-turn-start-project" } as never),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getWorktreeSetupOrigins: () => Effect.succeed([{ worktreePath, handoff: false }]),
           getForkSourceRunIds: () => Effect.succeed(projection.runs.map((run) => run.id)),
           getThreadRecords: () => {
             projectionReadCount += 1;
@@ -444,6 +445,8 @@ effectIt.effect.each([
   "legacy task marker",
   "legacy task marker unavailable",
   "legacy task markers on two members",
+  "legacy task registration",
+  "legacy single task registration",
   "both markers fail",
   "replacement after both fail",
   "renamed after both fail",
@@ -478,7 +481,8 @@ effectIt.effect.each([
       scenario === "replacement after both fail" ||
       scenario === "renamed after both fail";
     const task =
-      scenario.startsWith("legacy task marker") ||
+      scenario.startsWith("legacy task") ||
+      scenario.startsWith("legacy single task") ||
       scenario === "pruned at restore" ||
       scenario === "changed task branch" ||
       scenario === "removed task member" ||
@@ -815,12 +819,59 @@ effectIt.effect.each([
       expect(yield* restarted.pendingSetup(thread)).toBeUndefined();
       return;
     }
+    if (
+      scenario === "legacy task registration" ||
+      scenario === "legacy single task registration" ||
+      scenario === "changed task branch" ||
+      scenario === "removed task member" ||
+      scenario === "interrupted task retry"
+    ) {
+      // Model records persisted by older task repair before the upgrade.
+      const digest = yield* Digest.Digest;
+      const hash = (value: string) =>
+        digest.digest(Digest.sha256, new TextEncoder().encode(value)).pipe(Effect.map(Hex.encode));
+      const identity = Effect.fnUntraced(function* (target: string) {
+        const stat = yield* fs.stat(target);
+        return [
+          target,
+          stat.dev.toString(),
+          Option.getOrNull(stat.ino)?.toString(),
+          Option.getOrNull(stat.birthtime)?.getTime(),
+        ].join("\0");
+      });
+      const primary = yield* hash(yield* identity(worktreePath));
+      const member = yield* hash(
+        [
+          yield* identity(child),
+          yield* identity(path.join(child, ".git")),
+          yield* identity(admin),
+          yield* fs.readFileString(path.join(admin, "HEAD")),
+        ].join("\0"),
+      );
+      const folder = path.join(base, "pending-worktree-setup");
+      yield* fs.makeDirectory(folder);
+      yield* fs.writeFileString(
+        path.join(folder, "registration-" + primary),
+        scenario === "legacy single task registration" ? primary : [primary, member].join("\n"),
+      );
+    }
+    if (scenario === "retry task partial") {
+      for (const service of [first, yield* rebuild()]) {
+        const error = yield* service.restore(thread).pipe(Effect.flip);
+        expect(error._tag).toBe("WorktreeRecreateError");
+        expect(yield* fs.exists(path.join(base, "pending-worktree-setup"))).toBe(false);
+      }
+      yield* fs.writeFileString(path.join(admin, "index"), "");
+      const resumed = yield* rebuild();
+      expect(yield* resumed.pendingSetup(thread)).toBeUndefined();
+      yield* resumed.runSetupOnce(worktreePath, Effect.die("unexpected setup"));
+      return;
+    }
     if (scenario === "pruned at restore") {
       yield* fs.makeDirectory(path.join(repo("ignored").worktreePath, ".git"), { recursive: true });
     }
     if (
       scenario === "retry partial" ||
-      scenario === "retry task partial" ||
       scenario === "interrupted retry" ||
       scenario === "interrupted task retry" ||
       scenario === "active setup"
@@ -838,7 +889,7 @@ effectIt.effect.each([
       );
       const index = path.join(admin, "index");
       let setups = 0;
-      if (scenario === "retry partial" || scenario === "retry task partial") {
+      if (scenario === "retry partial") {
         failRetry = true;
         const secondError = yield* first.restore(thread).pipe(Effect.flip);
         failRetry = false;
@@ -912,6 +963,8 @@ effectIt.effect.each([
     if (
       scenario === "changed branch" ||
       scenario === "changed task branch" ||
+      scenario === "legacy task registration" ||
+      scenario === "legacy single task registration" ||
       scenario === "removed task member"
     ) {
       const manual = yield* next.pendingSetup(thread).pipe(Effect.flip);
@@ -927,13 +980,13 @@ effectIt.effect.each([
       expect(yield* next.pendingSetup(thread)).toBeUndefined();
       return;
     }
-    expect(yield* next.pendingSetup(thread)).toMatchObject({ worktreePath });
+    expect(yield* next.pendingSetup(thread)).toBeUndefined();
     repositories.push(repo("added"));
     yield* fs.makeDirectory(repo("added").worktreePath);
-    expect(yield* next.pendingSetup(thread)).toMatchObject({ worktreePath });
+    expect(yield* next.pendingSetup(thread)).toBeUndefined();
     yield* fs.rename(child, child + ".saved");
     yield* fs.makeDirectory(child);
-    expect((yield* next.pendingSetup(thread).pipe(Effect.flip)).message).toContain("manually");
+    expect(yield* next.pendingSetup(thread)).toBeUndefined();
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
@@ -1201,6 +1254,7 @@ function makeLocalCommandHarness(input: {
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly recreatedBeforeDispatch?: boolean;
   readonly submodulesDeferred?: boolean;
+  readonly setupOrigins?: ProjectionStore.ProjectionStoreV2Shape["getWorktreeSetupOrigins"];
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
@@ -2150,6 +2204,9 @@ function makeLocalCommandHarness(input: {
             } as never),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getWorktreeSetupOrigins:
+            input.setupOrigins ??
+            (() => Effect.succeed([{ worktreePath: input.worktreePath!, handoff: false }])),
           getForkSourceRunIds: () => Effect.succeed(parentRecords.runs.map((run) => run.id)),
           getThreadRecords,
           getTurnStartContext,
@@ -2817,6 +2874,58 @@ effectIt.effect.each(["project", "member"] as const)(
             { type: "error", failure: { message: expect.stringContaining("submodules") } },
           ]);
       }
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+effectIt.effect.each(["immediate", "pending", "shared", "unknown", "lookup failure"] as const)(
+  "does not infer setup permission from a restored MCP registration: %s",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "handoff-recovery-",
+      });
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      if (scenario !== "immediate")
+        yield* fileSystem.makeDirectory(path.join(worktreePath, ".git"), { recursive: true });
+      const alias = path.join(worktreesDir, "alias");
+      if (scenario === "shared") yield* fileSystem.symlink(path.dirname(worktreePath), alias);
+      const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        worktreesDir,
+        worktreePath,
+        fileSystem,
+        runSetup,
+        failReadsAfterRunning: true,
+        recreatedBeforeDispatch: scenario !== "immediate",
+        setupOrigins: (threadId) =>
+          scenario === "lookup failure"
+            ? Effect.fail(
+                new ProjectionStore.ProjectionStoreReadError({ threadId, cause: "unavailable" }),
+              )
+            : Effect.succeed(
+                scenario === "unknown"
+                  ? []
+                  : [
+                      { worktreePath, handoff: false },
+                      {
+                        worktreePath:
+                          scenario === "shared" ? path.join(alias, "restore") : worktreePath,
+                        handoff: true,
+                      },
+                    ],
+              ),
+      });
+      harness.createWorktree.mockImplementation(
+        mockClaimedCheckout(fileSystem, path, worktreePath),
+      );
+      yield* harness.start;
+      expect(runSetup).not.toHaveBeenCalled();
+      const continued = scenario !== "lookup failure" ? 1 : 0;
+      expect(harness.setupDone).toHaveBeenCalledTimes(continued);
+      expect(harness.open).toHaveBeenCalledTimes(continued);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 

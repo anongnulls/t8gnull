@@ -284,6 +284,10 @@ function makeHarness(options: HarnessOptions = {}) {
             });
           }),
         ).pipe(Layer.provide(layerThreadManagement));
+  const layerProjections = ProjectionStore.layer.pipe(
+    Layer.provide(NodeCrypto.layer),
+    Layer.provide(layerDatabase),
+  );
   const layerLaunch = ThreadLaunch.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -291,7 +295,7 @@ function makeHarness(options: HarnessOptions = {}) {
         layerLaunchThreads,
         layerReceipts,
         layerOrchestrator,
-        ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(layerDatabase)),
+        layerProjections,
         NodeServices.layer,
         IdAllocator.layer,
         options.getLaunchSettings === undefined
@@ -343,6 +347,7 @@ function makeHarness(options: HarnessOptions = {}) {
       layerRegistry,
       layerThreadManagement,
       layerTitleRegeneration,
+      layerProjections,
       layerOutbox,
       layerDatabase,
       layerExternalServices,
@@ -1599,6 +1604,13 @@ it.effect.each(deferredCheckoutScenarios)(
           child.repositoryPath,
         ).pipe(Effect.result);
         assert.equal(blocked._tag, "Failure");
+      }
+      if (scenario === "single") {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        assert.deepInclude(yield* store.getWorktreeSetupOrigins(threadId), {
+          worktreePath,
+          handoff: false,
+        });
       }
       if (scenario === "disabled") {
         assert.equal(projection.runs[0]?.status, "starting");

@@ -388,6 +388,8 @@ describe("t3_worktree_handoff", () => {
       expect(harness.dispatch).toHaveBeenCalledWith(
         expect.objectContaining({
           type: "thread.metadata.update",
+          // Recovery uses the persisted command to distinguish one-time MCP setup.
+          commandId: expect.stringMatching(/^command:mcp:.*:worktree-handoff:/),
           worktreePath: "/worktrees/project/feature/continue",
           continuation: expect.objectContaining({ text: "Keep going." }),
         }),

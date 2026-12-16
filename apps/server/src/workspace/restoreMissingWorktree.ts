@@ -90,7 +90,7 @@ export class WorktreeSetupHandoffError extends Schema.TaggedError<WorktreeSetupH
 ) {
   override get message(): string {
     return this.marker
-      ? `Cannot verify earlier setup for ${this.worktreePath}. Check the registered repository, branch and files. Complete or verify setup manually, then remove only the pending setup marker ${this.marker} and retry.`
+      ? `Cannot verify earlier setup for ${this.worktreePath}. Check the registered repository, branch and files. Complete or verify only approved setup manually. If it is done or no setup is authorized, remove only the pending setup marker ${this.marker} and retry.`
       : `Unable to verify pending setup for ${this.worktreePath}. Check access to the project and server state, then retry.`;
   }
 }
@@ -100,7 +100,6 @@ const isWorktreeSetupHandoffError = Schema.is(WorktreeSetupHandoffError);
 interface SetupRegistration {
   readonly checkout: string;
   readonly key: string;
-  readonly roots: ReadonlyArray<string>;
   /** Where the new checkout's claim was recorded before server handoff. */
   readonly claim?: "git" | "memory";
 }
@@ -384,10 +383,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   });
   const recreateMissingWorktree = Effect.fn("restoreMissingWorktree.recreate")(function* (
     input: Parameters<typeof addCheckout>[0],
-    onRegistrationVerified?: GitVcsDriver.CreateWorktreeProgress["onRegistrationVerified"],
-    recordSetup = false,
   ) {
-    const resumeRegistration = onRegistrationVerified !== undefined;
     let mark: string | null = null;
     let deferred = false;
     let claimedKey: string | undefined;
@@ -399,14 +395,11 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
           : {
               checkout: input.worktreePath,
               key: claimedKey,
-              roots: [],
               claim: mark === null ? "memory" : "git",
             },
       );
     yield* addCheckout(input, {
-      resumeRegistration,
       progress: {
-        ...(onRegistrationVerified ? { onRegistrationVerified } : {}),
         onSubmodulesFinished: ({ ok }) =>
           Effect.sync(() => {
             deferred = !ok;
@@ -426,7 +419,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
       // An unfinished registration can still be verified by the resume path.
       Effect.onError(() =>
         Effect.gen(function* () {
-          if (!recordSetup || mark !== null) return;
+          if (mark !== null) return;
           const { worktreePath } = input;
           if (!(yield* fileSystem.exists(path.join(worktreePath, ".git")))) return;
           if (yield* unfinishedCheckout(fileSystem, path, worktreePath)) return;
@@ -436,7 +429,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
     );
     // Keep the Git-admin recovery marker until setup is recorded, including
     // when writing server state fails before it can create a marker.
-    if (recordSetup) yield* handoff();
+    yield* handoff();
     if (mark !== null) {
       if (deferred) yield* deferSubmodules(input.worktreePath, mark);
       else yield* fileSystem.remove(mark, { force: true });
@@ -445,8 +438,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
 
   const resumeRegistration = Effect.fn("restoreMissingWorktree.resumeRegistration")(function* (
     input: Parameters<typeof addCheckout>[0],
-    setupPath: string,
-    roots: ReadonlyArray<string> = [],
+    scope: "task" | "standalone",
   ) {
     const { worktreePath, branch } = input;
     const incomplete = (cause?: unknown) =>
@@ -457,8 +449,8 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
     // Only the driver can authenticate the repository, registration and branch.
     // It reports a match even when a lock or partial files require manual work.
     let handoffError: WorktreeSetupHandoffError | undefined;
-    const resumed = yield* recreateMissingWorktree(input, (checkout) =>
-      markSetupPending(setupPath, { checkout, key: registration.key, roots }).pipe(
+    const onRegistrationVerified = (checkout: string) =>
+      markSetupPending(worktreePath, { checkout, key: registration.key }).pipe(
         Effect.mapError((error) => {
           // Leave the registration incomplete when there is no durable handoff.
           handoffError = error;
@@ -470,8 +462,13 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
             cause: error,
           });
         }),
-      ),
-    ).pipe(Effect.result);
+      );
+    // A verified task checkout permits completing Git's work only. Neither
+    // resuming it nor recreating it below grants permission to run project setup.
+    const resumed = yield* addCheckout(input, {
+      resumeRegistration: true,
+      ...(scope === "standalone" ? { progress: { onRegistrationVerified } } : {}),
+    }).pipe(Effect.result);
     if (handoffError) return yield* handoffError;
     if (resumed._tag === "Failure") return yield* incomplete(resumed.failure);
     if (yield* unfinishedCheckout(fileSystem, path, worktreePath))
@@ -504,11 +501,14 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
                   leftover ? clearLeftovers(checkout.worktreePath) : Effect.void,
                 ),
                 Effect.andThen(
-                  recreateMissingWorktree({
-                    cwd: checkout.repositoryPath,
-                    worktreePath: checkout.worktreePath,
-                    branch,
-                  }),
+                  addCheckout(
+                    {
+                      cwd: checkout.repositoryPath,
+                      worktreePath: checkout.worktreePath,
+                      branch,
+                    },
+                    {},
+                  ),
                 ),
                 Effect.mapError((cause) =>
                   cause._tag === "WorktreeRecreateNoBaseError"
@@ -552,11 +552,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
                         return yield* markSetupPending(worktreePath, null);
                     }
                     if (yield* unfinishedCheckout(fileSystem, path, checkout.worktreePath))
-                      yield* resumeRegistration(
-                        { ...checkout, branch },
-                        worktreePath,
-                        retained.repositories.map((repo) => repo.worktreePath),
-                      );
+                      yield* resumeRegistration({ ...checkout, branch }, "task");
                     if (mark !== null) yield* deferSubmodules(checkout.worktreePath, mark);
                   }),
                 { discard: true },
@@ -592,7 +588,6 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
           yield* markSetupPending(worktreePath, {
             checkout: worktreePath,
             key: original,
-            roots: [],
           });
           yield* deferSubmodules(worktreePath, pending).pipe(Effect.mapError(failed));
           return;
@@ -615,7 +610,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
       if (unfinished) {
         yield* resumeRegistration(
           { cwd: project.workspaceRoot, worktreePath, branch },
-          worktreePath,
+          "standalone",
         );
         // The verification callback already recorded setup for this registration.
         // An older Git reminder could have survived an interrupted checkout.
@@ -632,11 +627,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
       });
       yield* (leftover ? clearLeftovers(worktreePath) : Effect.void).pipe(
         Effect.andThen(
-          recreateMissingWorktree(
-            { cwd: project.workspaceRoot, worktreePath, branch },
-            undefined,
-            true,
-          ),
+          recreateMissingWorktree({ cwd: project.workspaceRoot, worktreePath, branch }),
         ),
         Effect.mapError((cause) =>
           cause._tag === "WorktreeRecreateNoBaseError" || cause._tag === "WorktreeSetupHandoffError"
@@ -773,28 +764,20 @@ export const layerThreadWorktreeRestore = Layer.effect(
         const fresh = !verified || verified.claim !== undefined;
         if (fresh) yield* begin;
         if (!verified) return yield* new WorktreeSetupHandoffError({ worktreePath });
-        const roots = new Set([worktreePath, ...verified.roots]);
-        const entries = yield* Effect.forEach([...roots], registration);
-        const claimed = entries.find(({ root }) => root === verified.checkout);
-        if (claimed?.key !== verified.key) {
-          if (!fresh && claimed && verified.key.startsWith(claimed.physicalKey + "\0"))
-            yield* begin;
+        const claimed = yield* registration(worktreePath);
+        if (claimed.root !== verified.checkout || claimed.key !== verified.key) {
+          if (!fresh && verified.key.startsWith(claimed.physicalKey + "\0")) yield* begin;
           return yield* new WorktreeSetupHandoffError({ worktreePath });
         }
-        const primary = entries[0]!;
-        const marker = primary.marker;
-        const ids = entries.map(({ id }) => id);
+        const { marker, id } = claimed;
         if (yield* fileSystem.exists(marker)) {
-          const saved = (yield* fileSystem.readFileString(marker)).split("\n");
-          if (saved[0] !== primary.id || !saved.every((id) => ids.includes(id)))
+          if ((yield* fileSystem.readFileString(marker)) !== id)
             return yield* manualHandoff(worktreePath, fresh ? barrier : marker);
-          if (ids.every((id) => saved.includes(id))) {
-            if (fresh) yield* fileSystem.remove(barrier);
-            return;
-          }
+          if (fresh) yield* fileSystem.remove(barrier);
+          return;
         }
         if (!fresh) yield* begin;
-        yield* fileSystem.writeFileString(barrier, ids.join("\n"));
+        yield* fileSystem.writeFileString(barrier, id);
         yield* fileSystem.rename(barrier, marker);
       },
       (effect, worktreePath) =>
@@ -832,19 +815,10 @@ export const layerThreadWorktreeRestore = Layer.effect(
           yield* markSetupPending(worktreePath, retry);
         const marker = primary.marker;
         if (!(yield* fileSystem.exists(marker))) return undefined;
-        const expected = (yield* fileSystem.readFileString(marker)).split("\n");
-        if (expected[0] !== primary.id || expected.some((id) => !/^[0-9a-f]{64}$/.test(id)))
-          return yield* manualHandoff(worktreePath, marker);
-        // Adding a repository under the lease must not drop setup owed by the
-        // original registrations. Removed or replaced checkouts cannot inherit it.
-        const task = yield* taskFolders.find(worktreePath);
-        const current = new Set([primary.id]);
-        for (const repo of task?.repositories ?? []) {
-          const child = yield* registration(repo.worktreePath);
-          if (!child.ready) return undefined;
-          current.add(child.id);
-        }
-        if (!expected.every((id) => current.has(id)))
+        // A previous version wrote task records while repairing members. Even
+        // a matching set of identities says nothing about setup permission.
+        const expected = yield* fileSystem.readFileString(marker);
+        if (expected !== primary.id || (yield* taskFolders.find(worktreePath)) !== null)
           return yield* manualHandoff(worktreePath, marker);
         return marker;
       },

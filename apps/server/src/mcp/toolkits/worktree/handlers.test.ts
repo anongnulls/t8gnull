@@ -15,6 +15,7 @@ import {
   ThreadId,
   type WorktreeMcpHandoffResult,
 } from "@t3tools/contracts";
+import type * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -29,6 +30,10 @@ import * as ProjectSetupScriptRunner from "../../../project/ProjectSetupScriptRu
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsStatusBroadcaster from "../../../vcs/VcsStatusBroadcaster.ts";
+import {
+  layerThreadWorktreeRestore,
+  ThreadWorktreeRestore,
+} from "../../../workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "../../../workspace/TaskFolders.ts";
 import {
   approveLayoutCommands,
@@ -73,6 +78,10 @@ type HandoffServices =
   | WorktreeMcpService.WorktreeMcpService
   | TaskFolders.TaskFolders
   | Layer.Success<ReturnType<typeof layerTaskFoldersWithGit>>
+  | Path.Path
+  | Digest.Digest
+  | ServerConfig.ServerConfig
+  | GitVcsDriver.GitVcsDriver
   | FileSystem.FileSystem;
 
 /**
@@ -98,6 +107,7 @@ const handoffFrom = <A, E>(
   }) => Effect.Effect<A, E, HandoffServices>,
   managedPolicy?: ManagedPolicySummary,
   continuationPrompt?: string,
+  taskSetup?: "approved" | "skipped" | "denied",
 ) => {
   const state: TaskFoldersTestState = {
     workspaceRoot: "/unset",
@@ -211,6 +221,11 @@ const handoffFrom = <A, E>(
     yield* run(project, "add", ".");
     yield* run(project, "commit", "-m", "initial");
     state.workspaceRoot = project;
+    if (taskSetup) {
+      const sibling = path.join(tmp, "sibling");
+      yield* run(tmp, "clone", "--local", "--quiet", project, sibling);
+      state.trackedFolders = [{ path: sibling, name: "sibling" }];
+    }
     const marker = path.join(tmp, "ran");
 
     const toolkit = yield* WorktreeToolkit.pipe(
@@ -222,6 +237,7 @@ const handoffFrom = <A, E>(
         .handle("t3_worktree_handoff", {
           branch: "handed-off",
           startFromOrigin: false,
+          ...(taskSetup === "skipped" ? { runSetupScript: false } : {}),
           ...(continuationPrompt ? { continuationPrompt } : {}),
         })
         .pipe(
@@ -368,6 +384,67 @@ it.live("t3_worktree_handoff from a Full access thread runs an approved layout c
 );
 
 const fullAccess: Modes = { runtimeMode: "full-access", interactionMode: "default" };
+it.live.each(["approved", "skipped", "denied"] as const)(
+  "repairs an interrupted task checkout without repeating or granting %s setup",
+  (decision) =>
+    handoffFrom(
+      decision === "denied" ? belowFullAccess[0]! : fullAccess,
+      ({ project, handoff, setupScriptRuns }) =>
+        Effect.gen(function* () {
+          const result = yield* handoff;
+          const { worktreePath, branch } = result;
+          assert.deepEqual(setupScriptRuns, decision === "approved" ? [worktreePath] : []);
+          const folders = yield* TaskFolders.TaskFolders;
+          const folder = yield* folders.find(worktreePath);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const git = (cwd: string, ...args: string[]) =>
+            driver.execute({ cwd, operation: "handoff-test", args });
+          const thread = { id: threadId, projectId, worktreePath, branch };
+          const restoreLayer = layerThreadWorktreeRestore.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: () =>
+                    Effect.succeedSome({ id: projectId, workspaceRoot: project } as Project),
+                }),
+                Layer.mock(GitWorkflowService.GitWorkflowService)({
+                  createWorktree: driver.createWorktree,
+                }),
+                ServerSettings.layerTest(),
+              ),
+            ),
+          );
+          const rebuild = () => ThreadWorktreeRestore.pipe(Effect.provide(restoreLayer));
+          for (const checkout of [
+            { repositoryPath: project, worktreePath },
+            folder!.repositories[0]!,
+          ]) {
+            yield* git(checkout.repositoryPath, "worktree", "remove", checkout.worktreePath);
+            yield* git(
+              checkout.repositoryPath,
+              "worktree",
+              "add",
+              "--no-checkout",
+              checkout.worktreePath,
+              branch,
+            );
+            const first = yield* rebuild();
+            yield* first.restore(thread);
+            assert.isTrue(
+              yield* folders.checkSubmodules(checkout.worktreePath, checkout.repositoryPath),
+            );
+            const restarted = yield* rebuild();
+            yield* restarted.restore(thread);
+            assert.isUndefined(yield* restarted.pendingSetup(thread));
+            yield* restarted.runSetupOnce(worktreePath, Effect.die("unexpected setup"));
+          }
+        }),
+      undefined,
+      undefined,
+      decision,
+    ),
+);
+
 it.live.each(["single", "project", "tracked"] as const)(
   "reports deferred submodules in the %s checkout and skips setup",
   (target) =>

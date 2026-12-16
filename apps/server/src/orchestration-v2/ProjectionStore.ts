@@ -822,6 +822,13 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadTitles: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<Record<ThreadId, string>, ProjectionStoreV2Error>;
+  /** This thread's recorded workspaces plus MCP handoffs that may be shared by other threads. */
+  readonly getWorktreeSetupOrigins: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly worktreePath: string; readonly handoff: boolean }>,
+    ProjectionStoreV2Error
+  >;
   readonly getThreadWorktreePaths: (options?: {
     readonly includeArchived?: boolean;
   }) => Effect.Effect<
@@ -11203,6 +11210,32 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    // Read the original bindings, not the latest metadata. A later branch rename,
+    // a mode change or a side chat must not erase the handoff's restrictions.
+    const getWorktreeSetupOrigins: ProjectionStoreV2Shape["getWorktreeSetupOrigins"] = (threadId) =>
+      sql<{ readonly worktree_path: string; readonly handoff: number }>`
+        SELECT json_extract(payload_json, '$.worktreePath') AS worktree_path, 0 AS handoff
+        FROM orchestration_events
+        WHERE application_event_version = 2 AND aggregate_kind = 'thread'
+          AND stream_id = ${threadId}
+          AND (event_type = 'thread.created'
+            OR (event_type = 'thread.metadata-updated' AND command_id GLOB '*:workspace'))
+          AND command_id IS NOT NULL AND command_id NOT GLOB 'command:mcp:*'
+          AND json_extract(payload_json, '$.createdBy') IN ('user', 'system')
+          AND json_type(payload_json, '$.worktreePath') = 'text'
+        UNION
+        SELECT json_extract(payload_json, '$.worktreePath') AS worktree_path, 1 AS handoff
+        FROM orchestration_events INDEXED BY idx_orch_events_command_id
+        WHERE command_id GLOB 'command:mcp:*:worktree-handoff:*'
+          AND event_type = 'thread.metadata-updated'
+          AND json_type(payload_json, '$.worktreePath') = 'text'
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({ worktreePath: row.worktree_path, handoff: row.handoff === 1 })),
+        ),
+        Effect.mapError(controlReadError(threadId)),
+      );
+
     const getThreadWorktreePaths: ProjectionStoreV2Shape["getThreadWorktreePaths"] = (options) =>
       sql<{ readonly thread_id: string; readonly worktree_path: string }>`
         SELECT thread_id, json_extract(payload_json, '$.worktreePath') AS worktree_path
@@ -12166,6 +12199,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
+      getWorktreeSetupOrigins: readOnReader(getWorktreeSetupOrigins),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),
