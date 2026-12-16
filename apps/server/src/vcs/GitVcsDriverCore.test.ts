@@ -49,7 +49,7 @@ import * as ServerConfig from "../config.ts";
 import { isNonRepositoryGitStderr, makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
-import { PreparingThread } from "./threadCheckout.ts";
+import { PreparingThread, threadTransport } from "./threadCheckout.ts";
 import { unsetInheritedRepositoryEnv } from "./VcsProcess.ts";
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
@@ -1518,6 +1518,97 @@ describe("pullCurrentBranch", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.each(["ssh", "ssh+git", "git+ssh"])(
+    "allows built-in SSH aliases under the same policy: %s",
+    (scheme) => {
+      assert.isNotNull(threadTransport(`${scheme}://host/path`, "ssh"));
+      assert.deepEqual(
+        threadTransport(`${scheme}://host/path`, "ssh"),
+        threadTransport("ssh://host/path", "ssh"),
+      );
+      assert.include(threadTransport(`${scheme}://host/path`, "file")!, "protocol.ssh.allow=never");
+      assert.isNull(threadTransport(`${scheme}::unused`, "ssh"));
+    },
+  );
+
+  it.effect.each(["fetch", "ls-remote"])(
+    "blocks a late custom transport selection for %s",
+    (subcommand) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { cwd, initialBranch, remoteHead, remote } = yield* cloneBehindRemote;
+          const tools = yield* makeTmpDir();
+          const helper = NodePath.join(tools, "git-remote-testfixture");
+          const marker = NodePath.join(cwd, ".fixture-invoked");
+          NodeFS.writeFileSync(helper, "#!/bin/sh\necho called > .fixture-invoked\nexit 1\n", {
+            mode: 0o755,
+          });
+          const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const env = yield* HostProcess.Environment;
+          let changed = false;
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (
+                !changed &&
+                ChildProcess.isStandardCommand(command) &&
+                command.args.includes(subcommand) &&
+                !command.args.includes("--get-url")
+              ) {
+                assert.isFalse(command.args.includes(remote));
+                NodeFS.appendFileSync(
+                  NodePath.join(cwd, ".git", "config"),
+                  `[remote "origin"]\nvcs = testfixture\n[protocol "testfixture"]\nallow = always\n[url "testfixture::fixture"]\ninsteadOf = ${remote}\n`,
+                );
+                changed = true;
+              }
+              return yield* delegate.spawn(command);
+            }),
+          );
+          const driver = yield* makeGitVcsDriverCore().pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          );
+          const result = yield* driver
+            .execute({
+              operation: "test.policy",
+              cwd,
+              args: [subcommand, "origin"],
+              allowNonZeroExit: true,
+              env: { LANGUAGE: "C" },
+            })
+            .pipe(
+              Effect.provideService(PreparingThread, true),
+              Effect.provideService(HostProcess.Environment, {
+                ...env,
+                PATH: tools + NodePath.delimiter + env.PATH,
+                GIT_ALLOW_PROTOCOL: "file",
+              }),
+            );
+          assert.isTrue(changed);
+          assert.isFalse(NodeFS.existsSync(marker));
+          assert.equal(result.exitCode, 0);
+          if (subcommand === "fetch") {
+            assert.equal(yield* git(cwd, ["rev-parse", "origin/" + initialBranch]), remoteHead);
+            assert.equal(yield* git(cwd, ["remote"]), "origin");
+          } else {
+            assert.include(result.stdout, remoteHead);
+          }
+        }),
+      ).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("preserves scoped fetch refspecs and an existing URL rewrite", () =>
+    Effect.gen(function* () {
+      const { cwd, initialBranch, remote, remoteHead } = yield* cloneBehindRemote;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      yield* git(cwd, ["config", `url.${remote}.insteadOf`, "fixture://project"]);
+      yield* git(cwd, ["remote", "set-url", "origin", "fixture://project"]);
+      const scoped = driver.fetchRemote({ cwd, remoteName: "origin", refName: initialBranch });
+      yield* withGitFileProtocol(scoped.pipe(Effect.provideService(PreparingThread, true)));
+      assert.equal(yield* git(cwd, ["rev-parse", "origin/" + initialBranch]), remoteHead);
+      assert.equal(yield* git(cwd, ["config", "--get", "remote.origin.url"]), "fixture://project");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("honors transport revocation between preflight and fetch spawn", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1559,49 +1650,104 @@ describe("pullCurrentBranch", () => {
     ).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect.each(["unmodified filter", "retention failure"] as const)(
-    "preflights only changed files and preserves the checkout on %s",
-    (scenario) =>
+  it.effect.each([
+    "unmodified filter",
+    "retention failure",
+    "rollback refusal",
+    "ref-lock rollback",
+  ] as const)("preflights only changed files and preserves the checkout on %s", (scenario) =>
+    Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["config", "filter.test.required", "true"]);
+      yield* git(cwd, ["config", "filter.test.smudge", "cat"]);
+      yield* git(cwd, ["config", "filter.test.clean", "cat"]);
+      yield* writeTextFile(
+        cwd,
+        ".gitattributes",
+        scenario === "retention failure" ? "" : "asset filter=test\n",
+      );
+      yield* writeTextFile(cwd, "asset", "preserve");
+      yield* writeTextFile(cwd, "plain", "original");
+      yield* git(cwd, ["add", "."]);
+      yield* git(cwd, ["commit", "-m", "original"]);
+      const original = yield* git(cwd, ["rev-parse", "HEAD"]);
+      if (scenario === "retention failure") {
+        yield* git(cwd, ["checkout", "--detach", "HEAD^"]);
+        yield* git(cwd, ["update-ref", "refs/t8gnull/pre-refresh/child", "HEAD"]);
+      } else if (scenario === "rollback refusal") {
+        yield* git(cwd, ["rm", "asset"]);
+      }
+      yield* writeTextFile(cwd, "plain", "updated");
+      yield* git(cwd, ["add", "plain"]);
+      yield* git(cwd, ["commit", "-m", "updated"]);
+      const targetCommit = yield* git(cwd, ["rev-parse", "HEAD"]);
+      yield* git(cwd, ["checkout", "--detach", original]);
+      // Keep the clean old file non-racy so the status check needs no conversion.
+      NodeFS.utimesSync(NodePath.join(cwd, "asset"), 1, 1);
+      yield* git(cwd, ["update-index", "--refresh"]);
+      const refresh = driver
+        .refreshCheckedOutBranch({ cwd, targetCommit, resetWhenHeadCommit: original })
+        .pipe(Effect.provideService(PreparingThread, true));
+      if (scenario === "rollback refusal" || scenario === "ref-lock rollback") {
+        const lock = NodePath.join(cwd, ".git", "HEAD.lock");
+        NodeFS.writeFileSync(lock, "");
+        const error = yield* refresh.pipe(Effect.flip);
+        assert.equal(yield* fs.readFileString(cwd + "/plain"), "original");
+        assert.equal(
+          error.operation,
+          scenario === "rollback refusal"
+            ? "GitVcsDriver.refreshCheckedOutBranch.move"
+            : "GitVcsDriver.refreshCheckedOutBranch.moveRef",
+        );
+        assert.equal(yield* git(cwd, ["rev-parse", "HEAD"]), original);
+        NodeFS.unlinkSync(lock);
+      } else if (scenario === "retention failure") {
+        const error = yield* refresh.pipe(Effect.flip);
+        assert.equal(error.operation, "GitVcsDriver.refreshCheckedOutBranch.keepPrevious");
+        assert.equal(yield* git(cwd, ["rev-parse", "HEAD"]), original);
+        assert.equal(yield* fs.readFileString(cwd + "/plain"), "original");
+      } else {
+        assert.isTrue((yield* refresh).moved);
+        assert.equal(yield* fs.readFileString(cwd + "/plain"), "updated");
+      }
+      assert.equal(yield* fs.readFileString(cwd + "/asset"), "preserve");
+      assert.equal(yield* git(cwd, ["status", "--porcelain"]), "");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["", "nested/"])(
+    "accounts for ignored attributes in %s before touching files",
+    (prefix) =>
       Effect.gen(function* () {
         const driver = yield* GitVcsDriver.GitVcsDriver;
         const fs = yield* FileSystem.FileSystem;
         const cwd = yield* makeTmpDir();
         yield* initRepoWithCommit(cwd);
-        yield* git(cwd, ["config", "filter.test.required", "true"]);
-        yield* git(cwd, ["config", "filter.test.smudge", "cat"]);
-        yield* git(cwd, ["config", "filter.test.clean", "cat"]);
-        yield* writeTextFile(cwd, ".gitattributes", "asset filter=test\n");
-        yield* writeTextFile(cwd, "asset", "preserve");
-        yield* writeTextFile(cwd, "plain", "original");
+        yield* writeTextFile(cwd, ".gitignore", ".gitattributes\n");
+        yield* writeTextFile(cwd, "a.txt", "before");
         yield* git(cwd, ["add", "."]);
         yield* git(cwd, ["commit", "-m", "original"]);
-        const original = yield* git(cwd, ["rev-parse", "HEAD"]);
-        if (scenario === "retention failure") {
-          yield* git(cwd, ["checkout", "--detach", "HEAD^"]);
-          yield* git(cwd, ["update-ref", "refs/t8gnull/pre-refresh/child", "HEAD"]);
-        }
-        yield* writeTextFile(cwd, "plain", "updated");
-        yield* git(cwd, ["add", "plain"]);
-        yield* git(cwd, ["commit", "-m", "updated"]);
+        yield* writeTextFile(cwd, "a.txt", "after");
+        yield* writeTextFile(cwd, prefix + "z.txt", "new");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "target"]);
         const targetCommit = yield* git(cwd, ["rev-parse", "HEAD"]);
-        yield* git(cwd, ["checkout", "--detach", original]);
-        // Keep the clean old file non-racy so the status check needs no conversion.
-        NodeFS.utimesSync(NodePath.join(cwd, "asset"), 1, 1);
-        yield* git(cwd, ["update-index", "--refresh"]);
+        yield* git(cwd, ["reset", "--hard", "HEAD^"]);
+        const originalCommit = yield* git(cwd, ["rev-parse", "HEAD"]);
+        yield* writeTextFile(cwd, prefix + ".gitattributes", "z.txt filter=test\n");
+        yield* git(cwd, ["config", "filter.test.required", "true"]);
         const refresh = driver
-          .refreshCheckedOutBranch({ cwd, targetCommit, resetWhenHeadCommit: original })
+          .refreshCheckedOutBranch({ cwd, targetCommit })
           .pipe(Effect.provideService(PreparingThread, true));
-        if (scenario === "retention failure") {
-          const error = yield* refresh.pipe(Effect.flip);
-          assert.equal(error.operation, "GitVcsDriver.refreshCheckedOutBranch.keepPrevious");
-          assert.equal(yield* git(cwd, ["rev-parse", "HEAD"]), original);
-          assert.equal(yield* fs.readFileString(cwd + "/plain"), "original");
-        } else {
-          assert.isTrue((yield* refresh).moved);
-          assert.equal(yield* fs.readFileString(cwd + "/plain"), "updated");
-        }
-        assert.equal(yield* fs.readFileString(cwd + "/asset"), "preserve");
+        yield* refresh.pipe(Effect.flip);
+        assert.equal(yield* fs.readFileString(cwd + "/a.txt"), "before");
+        assert.equal(yield* git(cwd, ["rev-parse", "HEAD"]), originalCommit);
         assert.equal(yield* git(cwd, ["status", "--porcelain"]), "");
+        yield* writeTextFile(cwd, prefix + ".gitattributes", "unrelated.txt filter=test\n");
+        assert.isTrue((yield* refresh).moved);
       }).pipe(Effect.provide(layerTest)),
   );
 

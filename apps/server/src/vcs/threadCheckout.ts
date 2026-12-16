@@ -53,10 +53,11 @@ export function checkoutOverrides(records: string, fetching: boolean): string[] 
 // Check the expanded fetch URL, including url.*.insteadOf. A helper can be
 // requested with either <transport>::<address> or <transport>://<address>.
 export function threadTransport(url: string, inherited: string | undefined): string[] | null {
-  if (!url || /[\r\n\0]/.test(url)) return null;
+  if (!url || /[\r\n\0\uFFFD]/.test(url)) return null;
   const builtins = ["file", "http", "https", "ssh", "git"];
   const scheme = /^([^/:]+)(::|:\/\/)/.exec(url);
-  if (scheme && (scheme[2] === "::" || !builtins.includes(scheme[1]!))) return null;
+  const protocol = scheme?.[1] === "git+ssh" || scheme?.[1] === "ssh+git" ? "ssh" : scheme?.[1];
+  if (scheme && (scheme[2] === "::" || !protocol || !builtins.includes(protocol))) return null;
 
   // A positive grant via GIT_ALLOW_PROTOCOL would override a late Git config
   // denial. Translate the parent's restrictions to denials only. Git itself
@@ -64,6 +65,42 @@ export function threadTransport(url: string, inherited: string | undefined): str
   const allowed = inherited?.split(":");
   const denied = builtins.filter((name) => allowed && !allowed.includes(name));
   return [...denied, "ext"].flatMap((name) => ["-c", `protocol.${name}.allow=never`]);
+}
+
+// Transfer the fetch behavior of the selected remote, never its transport,
+// URL or command settings. Each fetch gets a private name, so a change to
+// remote.<name>.vcs cannot select an unapproved helper after URL validation.
+export const remoteSettingsPattern =
+  "^remote\\..*\\.(fetch|tagopt|prune|prunetags|proxy|proxyauthmethod|mirror|promisor|partialclonefilter|serveroption)$";
+
+export function pinnedRemoteSettings(
+  remote: string,
+  url: string,
+  records: string,
+  name: string,
+  address: string,
+): Array<[string, string]> | null {
+  const values = records.split("\0");
+  if (values.pop() !== "") return null;
+  // Git expands the longest matching insteadOf prefix once. Use a fresh,
+  // full-length key so even a new rewrite of the checked URL cannot redirect it.
+  const settings: Array<[string, string]> = [
+    [`url.${url}.insteadOf`, address],
+    [`remote.${name}.url`, address],
+    [`remote.${name}.followRemoteHEAD`, "never"],
+  ];
+  const prefix = `remote.${remote}.`;
+  const allowed = new RegExp(remoteSettingsPattern);
+  for (const record of values) {
+    const newline = record.indexOf("\n");
+    const key = newline < 0 ? record : record.slice(0, newline);
+    if (!allowed.test(key) || key.includes("\uFFFD")) return null;
+    if (key.slice(0, key.lastIndexOf(".") + 1) !== prefix) continue;
+    const value = newline < 0 ? "true" : record.slice(newline + 1);
+    if (value.includes("\uFFFD")) return null;
+    settings.push([`remote.${name}.${key.slice(prefix.length)}`, value]);
+  }
+  return settings;
 }
 
 // File conversion consults arbitrarily named drivers. A list of names alone can become

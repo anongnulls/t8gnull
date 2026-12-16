@@ -61,6 +61,8 @@ import {
   checkoutOverrides,
   checkoutSnapshot,
   threadTransport,
+  pinnedRemoteSettings,
+  remoteSettingsPattern,
 } from "./threadCheckout.ts";
 import { isLocalGitRemote, withLocalGit } from "./localGit.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
@@ -1581,8 +1583,55 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           trialEnv,
         );
         if (seeded.exitCode !== 0) return yield* unsafe();
+        // The index supplies tracked attributes. Git also reads untracked
+        // .gitattributes even when the file or a parent directory is ignored.
+        const local = yield* probe(
+          [
+            ...snapshot.settings,
+            "ls-files",
+            "-z",
+            "--others",
+            "--",
+            ":(glob,icase)**/.gitattributes",
+          ],
+          { ...trialEnv, GIT_WORK_TREE: input.cwd },
+        );
+        const attributes = local.stdout.split("\0");
+        if (local.exitCode !== 0 || local.stdoutTruncated || attributes.pop() !== "")
+          return yield* unsafe();
+        const root = yield* fileSystem.realPath(input.cwd).pipe(Effect.mapError(unsafe));
+        for (const file of attributes) {
+          if (
+            file.includes("\uFFFD") ||
+            path.isAbsolute(file) ||
+            file.split(/[\\/]/).some((part) => !part || part === "." || part === "..") ||
+            path.basename(file).toLowerCase() !== ".gitattributes"
+          )
+            return yield* unsafe();
+          const source = path.join(input.cwd, file);
+          const target = path.join(staging, file);
+          const info = yield* fileSystem.stat(source).pipe(Effect.mapError(unsafe));
+          const real = yield* fileSystem.realPath(source).pipe(Effect.mapError(unsafe));
+          if (info.type !== "File" || real !== path.join(root, file)) return yield* unsafe();
+          yield* fileSystem
+            .makeDirectory(path.dirname(target), { recursive: true })
+            .pipe(Effect.mapError(unsafe));
+          yield* fileSystem.copyFile(source, target).pipe(Effect.mapError(unsafe));
+        }
         const trial = yield* probe([...snapshot.settings, ...input.args], trialEnv);
         if (trial.exitCode !== 0) return yield* unsafe();
+        // Removing a filtered file may succeed without conversion. Publishing
+        // the branch can still fail, so rehearse its restoration before mutation.
+        const reverse = yield* probe(
+          [
+            ...snapshot.settings,
+            ...input.args.slice(0, -2),
+            input.args.at(-1)!,
+            input.args.at(-2)!,
+          ],
+          trialEnv,
+        );
+        if (reverse.exitCode !== 0) return yield* unsafe();
       }
       Object.assign(env, snapshot.env);
       return [...checkoutConfig, ...snapshot.settings, ...input.args];
@@ -1603,7 +1652,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : null;
     if (!overrides) return yield* unsafe();
     if (fetching) {
-      const remote = input.args.slice(index + 1).find((arg) => !arg.startsWith("-"));
+      const remoteIndex = input.args.findIndex((arg, i) => i > index && !arg.startsWith("-"));
+      const remote = input.args[remoteIndex];
       if (!remote) return yield* unsafe();
       const resolved = yield* probe([
         ...input.args.slice(0, index),
@@ -1613,8 +1663,36 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         remote,
       ]);
       if (resolved.exitCode !== 0 || resolved.stdoutTruncated) return yield* unsafe();
-      const denials = threadTransport(resolved.stdout.replace(/\r?\n$/, ""), inherited);
+      const url = resolved.stdout.replace(/\r?\n$/, "");
+      const denials = threadTransport(url, inherited);
       if (!denials) return yield* unsafe();
+      const settings = yield* probe([
+        ...input.args.slice(0, index),
+        "config",
+        "--null",
+        "--get-regexp",
+        remoteSettingsPattern,
+      ]);
+      if (
+        settings.stdoutTruncated ||
+        (settings.exitCode !== 0 && !(settings.exitCode === 1 && !settings.stdout))
+      )
+        return yield* unsafe();
+      const name = `thread-${yield* random.uuidV4()}`;
+      const pinned = pinnedRemoteSettings(
+        remote,
+        url,
+        settings.stdout,
+        name,
+        yield* random.uuidV4(),
+      );
+      if (!pinned) return yield* unsafe();
+      // Keep URLs and proxy settings out of argv, diagnostics and repository config.
+      for (const [key, value] of pinned) {
+        const updated = gitConfigEnv(env, key, value, hostPlatform);
+        if (!Object.keys(updated).length) return yield* unsafe();
+        Object.assign(env, updated);
+      }
       env.GIT_ALLOW_PROTOCOL = undefined;
       // Apply denials last, including after any caller-supplied -c options.
       return [
@@ -1622,7 +1700,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ...overrides,
         ...input.args.slice(0, index),
         ...denials,
-        ...input.args.slice(index),
+        ...input.args.slice(index, remoteIndex),
+        name,
+        ...input.args.slice(remoteIndex + 1),
       ];
     }
     const args = [...input.args];
@@ -9399,7 +9479,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               ],
               { fallbackErrorDetail: "git failed to move the branch onto the pull request head" },
             ).pipe(
-              Effect.tapError(() => checkout(input.targetCommit, headCommit).pipe(Effect.ignore)),
+              Effect.tapError(() =>
+                checkout(input.targetCommit, headCommit).pipe(
+                  Effect.catch((cause) =>
+                    Effect.logError(
+                      "Could not roll back the worktree after a failed branch update",
+                      {
+                        cwd: input.cwd,
+                        cause,
+                      },
+                    ),
+                  ),
+                ),
+              ),
             );
             yield* Effect.try({
               try: () => {
