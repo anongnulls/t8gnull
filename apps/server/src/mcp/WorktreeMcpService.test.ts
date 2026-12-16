@@ -4,12 +4,15 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
   EnvironmentId,
+  MessageId,
   type OrchestrationV2ThreadProjection,
   type Project,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
   WorktreeMcpHandoffInput,
+  WorktreeMcpStatusResult,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -21,9 +24,15 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import {
+  OrchestratorV2,
   OrchestratorDispatchError,
   OrchestratorProjectionError,
 } from "../orchestration-v2/Orchestrator.ts";
@@ -92,6 +101,10 @@ const project: Project = {
 } as Project;
 
 interface HarnessOptions {
+  readonly bindings?: Pick<
+    ThreadManagementService.ThreadManagementService["Service"],
+    "getThreadRecords" | "dispatch"
+  >;
   readonly git?: Partial<GitWorkflowService.GitWorkflowService["Service"]>;
   readonly thread?: ThreadFixture | null;
   readonly threadReadError?: "projection" | "dispatch";
@@ -283,6 +296,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           dispatch,
           getThreadRecords,
+          ...options.bindings,
         } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
         Layer.mock(ProjectService.ProjectService)({
           getById,
@@ -446,6 +460,175 @@ describe("t3_worktree_handoff", () => {
         }
       }),
   );
+
+  it.effect.each([
+    { deferred: true, requested: true, outcome: "skipped-submodules" },
+    { deferred: true, requested: false, outcome: "not-requested" },
+    { deferred: false, requested: false, outcome: "not-requested" },
+    { deferred: false, requested: true, outcome: "scheduled" },
+  ] as const)(
+    "restores a handoff after a lost response ($outcome, deferred=$deferred)",
+    ({ deferred, requested, outcome }) =>
+      Effect.gen(function* () {
+        const db = yield* SqlClient.SqlClient;
+        const instanceId = ProviderInstanceId.make("codex");
+        const runtime = () =>
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "worktree-handoff" },
+            ProviderAdapterRegistry.layerFromAdapters([
+              {
+                instanceId,
+                driver: ProviderDriverKind.make("codex"),
+                getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+                planSelectionTransition: () =>
+                  Effect.succeed({ type: "apply_on_next_turn" as const }),
+                openSession: () => Effect.die("unexpected provider startup"),
+              },
+            ]),
+            { databaseLayer: Layer.succeed(SqlClient.SqlClient, db), runEffectWorker: false },
+          );
+        const prompt = "Continue the handoff fixture.";
+        const input = {
+          branch: "feature/committed",
+          ...(requested ? { continuationPrompt: prompt } : {}),
+        };
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* OrchestratorV2;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("command:create-handoff"),
+            threadId,
+            projectId,
+            title: "Worktree handoff",
+            modelSelection: { instanceId, model: "test" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          if (outcome === "skipped-submodules") {
+            const invalid = yield* orchestrator
+              .dispatch({
+                type: "thread.metadata.update",
+                commandId: CommandId.make("command:inconsistent-outcome"),
+                threadId,
+                expectedWorktreePath: null,
+                worktreePath: "/worktrees/project/other",
+                worktreeHandoffContinuation: "skipped-submodules",
+                continuation: {
+                  messageId: MessageId.make("message:must-not-run"),
+                  text: "Invalid continuation",
+                },
+              })
+              .pipe(Effect.result);
+            expect(invalid._tag).toBe("Failure");
+          }
+          const harness = makeHarness({
+            bindings: {
+              getThreadRecords: orchestrator.getThreadRecords,
+              dispatch: (command) => {
+                if (outcome !== "scheduled") expect(JSON.stringify(command)).not.toContain(prompt);
+                // The binding commits, then the transport loses its response.
+                return orchestrator.dispatch(command).pipe(Effect.andThen(Effect.interrupt));
+              },
+            },
+            git: {
+              createWorktree: (_input, options) =>
+                Effect.gen(function* () {
+                  yield* (
+                    options?.progress?.onSubmodulesFinished?.({ ok: !deferred, detail: null }) ??
+                    Effect.void
+                  );
+                  return {
+                    worktree: { path: "/worktrees/project/committed", refName: input.branch },
+                  };
+                }),
+            },
+          });
+          const lost = yield* Effect.exit(runHandoff(harness, input));
+          expect(Exit.isFailure(lost) && Cause.hasInterruptsOnly(lost.cause)).toBe(true);
+          expect(harness.removeWorktree).not.toHaveBeenCalled();
+        }).pipe(Effect.provide(runtime()));
+
+        // Recreate both services against the same SQLite database.
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* OrchestratorV2;
+          const harness = makeHarness({ bindings: orchestrator });
+          const status = WorktreeMcpService.WorktreeMcpService.use((service) =>
+            service.status(harness.scope),
+          ).pipe(
+            Effect.flatMap(Schema.decodeEffect(WorktreeMcpStatusResult)),
+            Effect.provide(harness.layer),
+          );
+          expect(yield* status).toMatchObject({
+            attached: true,
+            worktreePath: "/worktrees/project/committed",
+            handoffContinuation: outcome,
+          });
+          const retry = yield* Effect.exit(runHandoff(harness, input));
+          expectTypedFailure(retry, {
+            code: "already_in_worktree",
+            message: expect.stringContaining(
+              outcome === "skipped-submodules" ? "discarded" : "t3_worktree_status",
+            ),
+          });
+          expect(harness.createWorktree).not.toHaveBeenCalled();
+          expect(harness.runForThread).not.toHaveBeenCalled();
+          const records = yield* orchestrator.getThreadRecords(threadId, ["runs", "messages"]);
+          expect(records.runs).toHaveLength(outcome === "scheduled" ? 1 : 0);
+          expect(records.messages).toHaveLength(outcome === "scheduled" ? 1 : 0);
+          const rows = yield* db<{
+            event_type: string;
+            payload_json: string;
+            decision: string | null;
+            path: string | null;
+          }>`
+            SELECT event_type, payload_json,
+              json_extract(payload_json, '$.worktreeHandoffContinuation') AS decision,
+              json_extract(payload_json, '$.worktreePath') AS path
+            FROM orchestration_events WHERE stream_id = ${threadId}
+          `;
+          expect(rows).toContainEqual(
+            expect.objectContaining({
+              event_type: "thread.metadata-updated",
+              decision: outcome,
+              path: "/worktrees/project/committed",
+            }),
+          );
+          if (outcome !== "scheduled") expect(JSON.stringify(rows)).not.toContain(prompt);
+          yield* orchestrator.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("command:handoff-title"),
+            threadId,
+            title: "After handoff",
+          });
+          expect(yield* status).toMatchObject({ handoffContinuation: outcome });
+          if (outcome === "scheduled") return;
+          yield* orchestrator.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("command:replace-handoff"),
+            threadId,
+            worktreePath: "/worktrees/project/other",
+          });
+          expect(yield* status).not.toHaveProperty("handoffContinuation");
+        }).pipe(Effect.provide(runtime()));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("does not infer a continuation for a legacy handoff", () => {
+    const harness = makeHarness({ thread: { worktreePath: "/worktrees/project/legacy" } });
+    return WorktreeMcpService.WorktreeMcpService.use((service) =>
+      service.status(harness.scope),
+    ).pipe(
+      Effect.tap((result) =>
+        Effect.sync(() => expect(result).not.toHaveProperty("handoffContinuation")),
+      ),
+      Effect.asVoid,
+      Effect.provide(harness.layer),
+    );
+  });
 
   it.effect("fails when the thread is already attached to a worktree", () => {
     const harness = makeHarness({

@@ -1,7 +1,21 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { markdownTaskMarkerOffset } from "./markdownTaskList.ts";
-import { setMarkdownTaskChecked } from "./markdownTaskEdits.ts";
+import { setMarkdownTaskChecked, taskListMarkerOffset } from "./markdownTaskEdits.ts";
+
+describe("taskListMarkerOffset", () => {
+  it.each(["\n", "\r\n", "\r"])(
+    "finds a quoted task after a standalone bullet and %j",
+    (ending) => {
+      const markdown = ["> > 1) [ ] Earlier", "> > 2)  ", "> >    [X] Later"].join(ending);
+      expect(taskListMarkerOffset(markdown, markdown.indexOf("2)"))).toBe(markdown.indexOf("[X]"));
+    },
+  );
+
+  it("does not search ahead for a later item if the requested item has no checkbox", () => {
+    expect(taskListMarkerOffset("- Plain\n- [ ] Task", 0)).toBeNull();
+  });
+});
 
 describe("setMarkdownTaskChecked", () => {
   const markdown = "- [ ] First\n- [x] Second\n";

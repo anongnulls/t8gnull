@@ -101,11 +101,12 @@ describe("detectComposerTrigger", () => {
     });
   });
 
-  it.each(["budget $9.99"])("does not open the skill menu for the amount in %j", (text) =>
-    expect(detectComposerTrigger(text, text.length)).toBeNull(),
+  it.each(["budget $9.99", "budget $10k.", "budget $1,200.50!?)", "budget $5e3;"])(
+    "does not open the skill menu for the amount in %j",
+    (text) => expect(detectComposerTrigger(text, text.length)).toBeNull(),
   );
 
-  it.each(["$"])("still detects the skill prefix %j", (text) => {
+  it.each(["$", "$10keys", "$5e3tools"])("still detects the skill prefix %j", (text) => {
     expect(detectComposerTrigger(text, text.length)).toMatchObject({
       kind: "skill",
       query: text.slice(1),

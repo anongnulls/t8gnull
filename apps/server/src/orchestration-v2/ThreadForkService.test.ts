@@ -3,6 +3,7 @@ import {
   ContextTransferId,
   EnvironmentId,
   MessageId,
+  NodeId,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2Run,
@@ -16,6 +17,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
+import { makeSubagentChildThread } from "@t3tools/provider-core/server/subagentProjection";
 import * as ThreadForkService from "./ThreadForkService.ts";
 
 const sourceThreadId = ThreadId.make("thread:fork-snoozed-source");
@@ -147,6 +149,7 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
         threadId: ThreadId.make("linked-parent"),
         title: "Linked parent",
       },
+      worktreeHandoffContinuation: "skipped-submodules",
       handoff: {
         state: "departed",
         handoffId: "handoff:fork-source",
@@ -173,6 +176,20 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
     assert.isNull(result.targetThread.autoSettleDisabledAt);
     assert.isUndefined(result.targetThread.delegatedFrom);
     assert.isUndefined(result.targetThread.handoff);
+    assert.isUndefined(result.targetThread.worktreeHandoffContinuation);
+    const child = makeSubagentChildThread({
+      parentThread: sourceThread,
+      childThreadId: ThreadId.make("thread:child"),
+      parentNodeId: NodeId.make("node:parent"),
+      activeProviderThreadId: null,
+      providerInstanceId,
+      modelSelection,
+      title: "Child",
+      now: forkCreatedAt,
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    assert.isUndefined(child.worktreeHandoffContinuation);
     assert.equal(result.targetThread.historyOrigin, "v1_import");
     assert.deepEqual(result.targetThread.linkOrigin, linkOrigin);
     assert.deepEqual(result.targetThread.tags, ["private"]);

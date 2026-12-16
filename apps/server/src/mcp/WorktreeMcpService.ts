@@ -163,15 +163,24 @@ const make = Effect.gen(function* () {
     scope: McpThreadInvocationScope,
     input: WorktreeMcpHandoffInput,
   ) {
-    const alreadyInWorktree = (worktreePath: string) =>
+    const alreadyInWorktree = (
+      worktreePath: string,
+      outcome: WorktreeMcpStatusResult["handoffContinuation"],
+    ) =>
       failure(
         "already_in_worktree",
-        `Thread '${scope.thread.threadId}' is already attached to worktree '${worktreePath}'.`,
+        `Thread '${scope.thread.threadId}' is already attached to worktree '${worktreePath}'.` +
+          (outcome === "skipped-submodules"
+            ? " The requested continuation was discarded because submodules needed preparation. After operator review and setup, send a new message."
+            : " Check t3_worktree_status for the recorded handoff outcome."),
       );
 
     const projection = yield* loadThread(scope);
     if (projection.thread.worktreePath !== null) {
-      return yield* alreadyInWorktree(projection.thread.worktreePath);
+      return yield* alreadyInWorktree(
+        projection.thread.worktreePath,
+        projection.thread.worktreeHandoffContinuation,
+      );
     }
     if (projection.thread.archivedAt !== null) {
       return yield* failure(
@@ -372,7 +381,10 @@ const make = Effect.gen(function* () {
           // A concurrent UI binding may have landed during git work; do not orphan a second worktree.
           const recheck = yield* loadThread(scope);
           if (recheck.thread.worktreePath !== null) {
-            return yield* alreadyInWorktree(recheck.thread.worktreePath);
+            return yield* alreadyInWorktree(
+              recheck.thread.worktreePath,
+              recheck.thread.worktreeHandoffContinuation,
+            );
           }
           if (recheck.thread.archivedAt !== null) {
             return yield* failure(
@@ -388,6 +400,14 @@ const make = Effect.gen(function* () {
               branch: worktree.refName,
               worktreePath,
               expectedWorktreePath: null,
+              // The response can be lost when binding detaches this session.
+              // Record only the decision for a discarded prompt, never its text.
+              worktreeHandoffContinuation:
+                input.continuationPrompt === undefined
+                  ? "not-requested"
+                  : submodulesDeferred
+                    ? "skipped-submodules"
+                    : "scheduled",
               // Binding detaches the session and ends the caller; a later send could lose the race.
               ...(continuationPrompt === undefined
                 ? {}
@@ -529,10 +549,14 @@ const make = Effect.gen(function* () {
 
       const defaultStartFromOrigin = yield* readDefaultStartFromOrigin(project.id);
 
+      const { worktreePath, branch, worktreeHandoffContinuation } = projection.thread;
       const result: WorktreeMcpStatusResult = {
-        attached: projection.thread.worktreePath !== null,
-        worktreePath: projection.thread.worktreePath,
-        branch: projection.thread.branch,
+        attached: worktreePath !== null,
+        ...(worktreePath !== null && worktreeHandoffContinuation !== undefined
+          ? { handoffContinuation: worktreeHandoffContinuation }
+          : {}),
+        worktreePath,
+        branch,
         projectWorkspaceRoot: project.workspaceRoot,
         defaultStartFromOrigin,
       };

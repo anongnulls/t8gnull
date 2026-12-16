@@ -79,8 +79,21 @@ export const WorktreeMcpHandoffResult = Schema.Struct({
 });
 export type WorktreeMcpHandoffResult = typeof WorktreeMcpHandoffResult.Type;
 
+/** Historical disposition only. This contains no message and never schedules a turn. */
+export const WorktreeHandoffContinuation = Schema.Literals([
+  "not-requested",
+  "scheduled",
+  "skipped-submodules",
+]);
+
 export const WorktreeMcpStatusResult = Schema.Struct({
   attached: Schema.Boolean,
+  handoffContinuation: Schema.optional(
+    WorktreeHandoffContinuation.annotate({
+      description:
+        "Continuation decision at handoff for this binding. Absent for older or non-handoff bindings. Scheduled does not imply completion.",
+    }),
+  ),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   branch: Schema.NullOr(GitRefName),
   projectWorkspaceRoot: TrimmedNonEmptyString,

@@ -18,6 +18,7 @@ import {
   collectLimitPools,
   elapsedShare,
   exhaustedUsageWindow,
+  hubRoutes,
   paceOf,
   paceRemainingPercent,
   resolveNewThreadModelSelection,
@@ -1065,6 +1066,21 @@ describe("/usage-limits", () => {
       ],
     },
   ];
+
+  it.each([
+    ["gpt-5.2(high)", "gpt-5.2"],
+    ["a(x)b(high)", "a(x)b"],
+    ["a(x)b", "a(x)b"],
+    ["solo(high)", "solo(high)"],
+  ])("hubRoutes selects the account for %s using the listing for %s", (model, expected) => {
+    const accounts = ["gpt-5.2", "gpt-5.2(high)", "a", "a(x)b", "a(x)b(high)", "solo(high)"].map(
+      (id) => ({ id, driver: selected.driver, usageLimits: limits, models: [id] }),
+    );
+    const hubs = sources.map((source) => ({ ...source, accounts }));
+    expect(
+      accounts.filter(hubRoutes(hubs, selected.driver, model)).map((account) => account.id),
+    ).toEqual([expected]);
+  });
 
   it("uses hub credit balances and redemption targets in the composer, including native duplicates", () => {
     const hubs = sources.map((source) => ({

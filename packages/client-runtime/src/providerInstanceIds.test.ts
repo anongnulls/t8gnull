@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveAvailableInstanceId } from "./providerInstanceIds.ts";
+import { deriveAvailableInstanceId, deriveInstanceId } from "./providerInstanceIds.ts";
+
+describe("deriveInstanceId", () => {
+  it("trims both edge separators and keeps the normalized internal separators", () => {
+    expect(deriveInstanceId("driver", "_First_Second_Third_")).toBe("driver_first_second_third");
+    expect(deriveInstanceId("driver", "___First___Second---Third___")).toBe(
+      "driver_first_second_third",
+    );
+    expect(deriveInstanceId("driver", "___")).toBe("");
+  });
+});
 
 describe("deriveAvailableInstanceId", () => {
   it("derives a collision-free instance id without exceeding the slug limit", () => {

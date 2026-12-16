@@ -17,6 +17,18 @@ function order(files: ReadonlyArray<TestFile>): Array<string> {
 }
 
 describe("orderDiffFilesForReview", () => {
+  it.each([
+    'import  "./worker.ts?url"',
+    'import (  "./worker.ts?worker&inline" )',
+    "const worker = require ( './worker.ts?raw' )",
+    "export { run } from './worker.ts'",
+  ])("orders a dependency before its importer for %s", (line) => {
+    expect(order([file("src/app.ts", [line]), file("src/worker.ts")])).toEqual([
+      "src/worker.ts",
+      "src/app.ts",
+    ]);
+  });
+
   it("places source before tests and generated files across path conventions", () => {
     const source = ["src/app.ts", "src/dist.ts", "src/testing.ts"];
     const tests = [
