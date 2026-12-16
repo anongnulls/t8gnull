@@ -2877,8 +2877,22 @@ effectIt.effect.each(["project", "member"] as const)(
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
-effectIt.effect.each(["immediate", "pending", "shared", "unknown", "lookup failure"] as const)(
-  "does not infer setup permission from a restored MCP registration: %s",
+const restoredHandoffCases = [
+  "immediate",
+  "pending",
+  "shared",
+  "removed",
+  "permission denied",
+  "retargeted",
+  "replaced",
+  "current alias",
+  "unrelated",
+  "unknown",
+  "lookup failure",
+] as const;
+
+effectIt.effect.each(restoredHandoffCases)(
+  "checks setup permission independently of a restored MCP registration: %s",
   (scenario) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -2886,17 +2900,52 @@ effectIt.effect.each(["immediate", "pending", "shared", "unknown", "lookup failu
       const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "handoff-recovery-",
       });
-      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const actual = path.join(worktreesDir, "project", "restore");
+      const worktreePath =
+        scenario === "current alias" ? path.join(worktreesDir, "shared") : actual;
       if (scenario !== "immediate")
-        yield* fileSystem.makeDirectory(path.join(worktreePath, ".git"), { recursive: true });
+        yield* fileSystem.makeDirectory(path.join(actual, ".git"), { recursive: true });
+      if (scenario === "current alias") yield* fileSystem.symlink(actual, worktreePath);
       const alias = path.join(worktreesDir, "alias");
-      if (scenario === "shared") yield* fileSystem.symlink(path.dirname(worktreePath), alias);
+      const historical = path.join(alias, scenario === "unrelated" ? "another" : "restore");
+      if (scenario !== "immediate" && scenario !== "pending") {
+        yield* fileSystem.symlink(path.dirname(actual), alias);
+        if (scenario !== "unrelated")
+          expect(yield* fileSystem.realPath(historical)).toBe(yield* fileSystem.realPath(actual));
+        if (scenario === "retargeted" || scenario === "removed" || scenario === "replaced") {
+          yield* fileSystem.remove(alias);
+          if (scenario === "retargeted") {
+            const other = path.join(worktreesDir, "other");
+            yield* fileSystem.makeDirectory(path.join(other, "restore"), { recursive: true });
+            yield* fileSystem.symlink(other, alias);
+          }
+          if (scenario === "replaced")
+            yield* fileSystem.makeDirectory(historical, { recursive: true });
+        }
+      }
+      const historicalReads = vi.fn(() =>
+        Effect.fail(
+          PlatformError.systemError({
+            _tag: "PermissionDenied",
+            module: "FileSystem",
+            method: "realPath",
+            pathOrDescriptor: historical,
+          }),
+        ),
+      );
       const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
       const harness = makeLocalCommandHarness({
         text: "Continue",
         worktreesDir,
         worktreePath,
-        fileSystem,
+        fileSystem:
+          scenario === "permission denied" || scenario === "unrelated"
+            ? {
+                ...fileSystem,
+                realPath: (target) =>
+                  target === historical ? historicalReads() : fileSystem.realPath(target),
+              }
+            : fileSystem,
         runSetup,
         failReadsAfterRunning: true,
         recreatedBeforeDispatch: scenario !== "immediate",
@@ -2912,7 +2961,9 @@ effectIt.effect.each(["immediate", "pending", "shared", "unknown", "lookup failu
                       { worktreePath, handoff: false },
                       {
                         worktreePath:
-                          scenario === "shared" ? path.join(alias, "restore") : worktreePath,
+                          scenario === "pending" || scenario === "immediate"
+                            ? worktreePath
+                            : historical,
                         handoff: true,
                       },
                     ],
@@ -2922,10 +2973,11 @@ effectIt.effect.each(["immediate", "pending", "shared", "unknown", "lookup failu
         mockClaimedCheckout(fileSystem, path, worktreePath),
       );
       yield* harness.start;
-      expect(runSetup).not.toHaveBeenCalled();
+      expect(runSetup).toHaveBeenCalledTimes(scenario === "unrelated" ? 1 : 0);
       const continued = scenario !== "lookup failure" ? 1 : 0;
       expect(harness.setupDone).toHaveBeenCalledTimes(continued);
       expect(harness.open).toHaveBeenCalledTimes(continued);
+      expect(historicalReads).not.toHaveBeenCalled();
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 

@@ -458,26 +458,17 @@ export const layer: Layer.Layer<
         )
       )
         return false;
-      const handoffs = origins.filter((origin) => origin.handoff);
-      if (handoffs.length === 0) return true;
-      if (handoffs.some((origin) => normalizeProjectPathForComparison(origin.worktreePath) === key))
-        return false;
-      // A shared thread may use the real spelling of a symlinked worktrees directory.
-      // The generated checkout leaf stays the same. Avoid touching unrelated paths.
-      const current = yield* fileSystem.realPath(worktreePath);
+      // The generated directory name includes a hash of the Git common directory
+      // and branch. A historical match can only veto setup. The old parent may
+      // disappear, deny access or point elsewhere, so never consult it for permission.
       const leaf = (target: string) => path.basename(target).normalize().toLowerCase();
-      for (const origin of handoffs) {
-        if (leaf(origin.worktreePath) !== leaf(current)) continue;
-        const actual = yield* fileSystem
-          .realPath(origin.worktreePath)
-          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
-        if (
-          actual &&
-          normalizeProjectPathForComparison(actual) === normalizeProjectPathForComparison(current)
-        )
-          return false;
-      }
-      return true;
+      const handedOff = new Set(
+        origins.filter((origin) => origin.handoff).map((origin) => leaf(origin.worktreePath)),
+      );
+      if (handedOff.size === 0) return true;
+      if (handedOff.has(leaf(worktreePath))) return false;
+      // A shared thread may itself be bound through an alias.
+      return !handedOff.has(leaf(yield* fileSystem.realPath(worktreePath)));
     });
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
