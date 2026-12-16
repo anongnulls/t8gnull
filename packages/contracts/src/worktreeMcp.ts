@@ -86,7 +86,22 @@ export const WorktreeHandoffContinuation = Schema.Literals([
   "skipped-submodules",
 ]);
 
+/** A snapshot of why setup did not run at handoff, never a permission or a pending task. */
+export const WorktreeHandoffPreparation = Schema.Union([
+  Schema.Struct({ submodulesDeferred: Schema.Literal(false) }),
+  Schema.Struct({
+    submodulesDeferred: Schema.Literal(true),
+    setup: Schema.Literals(["withheld", "opted-out", "restricted", "no-script", "unknown"]),
+  }),
+]);
+
 export const WorktreeMcpStatusResult = Schema.Struct({
+  handoffPreparation: Schema.optional(
+    WorktreeHandoffPreparation.annotate({
+      description:
+        "Historical submodule deferral at handoff. If setup was withheld, ask the operator to verify whether manual setup is still needed and authorized. This neither grants permission nor tracks completion. Absent for older or non-handoff bindings.",
+    }),
+  ),
   attached: Schema.Boolean,
   handoffContinuation: Schema.optional(
     WorktreeHandoffContinuation.annotate({

@@ -4,7 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
   EnvironmentId,
-  MessageId,
+  ServerSettingsError,
   type OrchestrationV2ThreadProjection,
   type Project,
   ProjectId,
@@ -66,6 +66,7 @@ const makeScope = (
 });
 
 interface ThreadFixture {
+  readonly worktreeHandoffContinuation?: OrchestrationV2ThreadProjection["thread"]["worktreeHandoffContinuation"];
   readonly linkOrigin?: OrchestrationV2ThreadProjection["thread"]["linkOrigin"];
   readonly branch?: string | null;
   readonly worktreePath?: string | null;
@@ -113,6 +114,8 @@ interface HarnessOptions {
   readonly notARepo?: boolean;
   readonly newWorktreesStartFromOrigin?: boolean;
   readonly projectNewWorktreesStartFromOrigin?: boolean;
+  readonly configuredSetup?: boolean;
+  readonly settingsUnavailable?: boolean;
   readonly setupScript?: "started" | "no-script" | "fails" | "dies";
   readonly dispatchFails?: boolean;
   readonly dispatchDies?: boolean;
@@ -301,18 +304,40 @@ const makeHarness = (options: HarnessOptions = {}) => {
         Layer.mock(ProjectService.ProjectService)({
           getById,
         } satisfies Partial<ProjectService.ProjectService["Service"]>),
-        ServerSettings.layerTest({
-          newWorktreesStartFromOrigin: options.newWorktreesStartFromOrigin ?? false,
-          ...(options.projectNewWorktreesStartFromOrigin === undefined
-            ? {}
-            : {
-                projectSettingsOverrides: {
-                  [projectId]: {
-                    newWorktreesStartFromOrigin: options.projectNewWorktreesStartFromOrigin,
-                  },
-                },
-              }),
-        }),
+        options.settingsUnavailable
+          ? Layer.mock(ServerSettings.ServerSettingsService)({
+              managedPolicy: undefined,
+              getSettings: Effect.fail(
+                new ServerSettingsError({
+                  operation: "normalize",
+                  settingsPath: "<memory>",
+                  cause: new Error("unavailable"),
+                }),
+              ),
+            })
+          : ServerSettings.layerTest({
+              defaultProjectScripts: options.configuredSetup
+                ? [
+                    {
+                      id: "fixture",
+                      name: "Fixture",
+                      command: "fixture-setup",
+                      icon: "configure",
+                      runOnWorktreeCreate: true,
+                    },
+                  ]
+                : [],
+              newWorktreesStartFromOrigin: options.newWorktreesStartFromOrigin ?? false,
+              ...(options.projectNewWorktreesStartFromOrigin === undefined
+                ? {}
+                : {
+                    projectSettingsOverrides: {
+                      [projectId]: {
+                        newWorktreesStartFromOrigin: options.projectNewWorktreesStartFromOrigin,
+                      },
+                    },
+                  }),
+            }),
         Layer.mock(GitWorkflowService.GitWorkflowService)({
           listRefs,
           listLocalBranchNames,
@@ -462,13 +487,17 @@ describe("t3_worktree_handoff", () => {
   );
 
   it.effect.each([
-    { deferred: true, requested: true, outcome: "skipped-submodules" },
-    { deferred: true, requested: false, outcome: "not-requested" },
-    { deferred: false, requested: false, outcome: "not-requested" },
-    { deferred: false, requested: true, outcome: "scheduled" },
+    { deferred: true, requested: true, outcome: "skipped-submodules", setup: "withheld" },
+    { deferred: true, requested: false, outcome: "not-requested", setup: "withheld" },
+    { deferred: true, requested: false, outcome: "not-requested", setup: "opted-out" },
+    { deferred: true, requested: false, outcome: "not-requested", setup: "restricted" },
+    { deferred: true, requested: false, outcome: "not-requested", setup: "unknown" },
+    { deferred: true, requested: false, outcome: "not-requested", setup: "no-script" },
+    { deferred: false, requested: false, outcome: "not-requested", setup: undefined },
+    { deferred: false, requested: true, outcome: "scheduled", setup: undefined },
   ] as const)(
-    "restores a handoff after a lost response ($outcome, deferred=$deferred)",
-    ({ deferred, requested, outcome }) =>
+    "restores a handoff after a lost response ($outcome, deferred=$deferred, setup=$setup)",
+    ({ deferred, requested, outcome, setup }) =>
       Effect.gen(function* () {
         const db = yield* SqlClient.SqlClient;
         const instanceId = ProviderInstanceId.make("codex");
@@ -488,7 +517,12 @@ describe("t3_worktree_handoff", () => {
             { databaseLayer: Layer.succeed(SqlClient.SqlClient, db), runEffectWorker: false },
           );
         const prompt = "Continue the handoff fixture.";
+        const preparation = deferred
+          ? { submodulesDeferred: true, setup }
+          : { submodulesDeferred: false };
         const input = {
+          startFromOrigin: false,
+          ...(setup === "opted-out" ? { runSetupScript: false } : {}),
           branch: "feature/committed",
           ...(requested ? { continuationPrompt: prompt } : {}),
         };
@@ -501,31 +535,16 @@ describe("t3_worktree_handoff", () => {
             projectId,
             title: "Worktree handoff",
             modelSelection: { instanceId, model: "test" },
-            runtimeMode: "full-access",
+            runtimeMode: setup === "restricted" ? "approval-required" : "full-access",
             interactionMode: "default",
             branch: null,
             worktreePath: null,
             createdBy: "user",
             creationSource: "web",
           });
-          if (outcome === "skipped-submodules") {
-            const invalid = yield* orchestrator
-              .dispatch({
-                type: "thread.metadata.update",
-                commandId: CommandId.make("command:inconsistent-outcome"),
-                threadId,
-                expectedWorktreePath: null,
-                worktreePath: "/worktrees/project/other",
-                worktreeHandoffContinuation: "skipped-submodules",
-                continuation: {
-                  messageId: MessageId.make("message:must-not-run"),
-                  text: "Invalid continuation",
-                },
-              })
-              .pipe(Effect.result);
-            expect(invalid._tag).toBe("Failure");
-          }
           const harness = makeHarness({
+            configuredSetup: setup !== "no-script",
+            settingsUnavailable: setup === "unknown",
             bindings: {
               getThreadRecords: orchestrator.getThreadRecords,
               dispatch: (command) => {
@@ -566,6 +585,7 @@ describe("t3_worktree_handoff", () => {
             attached: true,
             worktreePath: "/worktrees/project/committed",
             handoffContinuation: outcome,
+            handoffPreparation: preparation,
           });
           const retry = yield* Effect.exit(runHandoff(harness, input));
           expectTypedFailure(retry, {
@@ -574,6 +594,19 @@ describe("t3_worktree_handoff", () => {
               outcome === "skipped-submodules" ? "discarded" : "t3_worktree_status",
             ),
           });
+          if (deferred) {
+            expectTypedFailure(retry, {
+              message: expect.stringContaining(
+                {
+                  withheld: "verify whether manual setup",
+                  "opted-out": "opted out",
+                  restricted: "restricted",
+                  "no-script": "no setup script",
+                  unknown: "could not be verified",
+                }[setup],
+              ),
+            });
+          }
           expect(harness.createWorktree).not.toHaveBeenCalled();
           expect(harness.runForThread).not.toHaveBeenCalled();
           const records = yield* orchestrator.getThreadRecords(threadId, ["runs", "messages"]);
@@ -583,9 +616,11 @@ describe("t3_worktree_handoff", () => {
             event_type: string;
             payload_json: string;
             decision: string | null;
+            preparation: string | null;
             path: string | null;
           }>`
             SELECT event_type, payload_json,
+              json_extract(payload_json, '$.worktreeHandoffPreparation') AS preparation,
               json_extract(payload_json, '$.worktreeHandoffContinuation') AS decision,
               json_extract(payload_json, '$.worktreePath') AS path
             FROM orchestration_events WHERE stream_id = ${threadId}
@@ -594,6 +629,7 @@ describe("t3_worktree_handoff", () => {
             expect.objectContaining({
               event_type: "thread.metadata-updated",
               decision: outcome,
+              preparation: JSON.stringify(preparation),
               path: "/worktrees/project/committed",
             }),
           );
@@ -604,7 +640,10 @@ describe("t3_worktree_handoff", () => {
             threadId,
             title: "After handoff",
           });
-          expect(yield* status).toMatchObject({ handoffContinuation: outcome });
+          expect(yield* status).toMatchObject({
+            handoffContinuation: outcome,
+            handoffPreparation: preparation,
+          });
           if (outcome === "scheduled") return;
           yield* orchestrator.dispatch({
             type: "thread.metadata.update",
@@ -613,8 +652,24 @@ describe("t3_worktree_handoff", () => {
             worktreePath: "/worktrees/project/other",
           });
           expect(yield* status).not.toHaveProperty("handoffContinuation");
+          expect(yield* status).not.toHaveProperty("handoffPreparation");
         }).pipe(Effect.provide(runtime()));
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect.each(["not-requested", "skipped-submodules", "scheduled", undefined] as const)(
+    "does not infer a setup decision for an older handoff (%s)",
+    (worktreeHandoffContinuation) =>
+      Effect.gen(function* () {
+        const harness = makeHarness({
+          thread: { worktreePath: "/worktrees/project/legacy", worktreeHandoffContinuation },
+        });
+        const result = yield* WorktreeMcpService.WorktreeMcpService.use((service) =>
+          service.status(harness.scope),
+        ).pipe(Effect.provide(harness.layer));
+        expect(result.handoffContinuation).toBe(worktreeHandoffContinuation);
+        expect(result).not.toHaveProperty("handoffPreparation");
+      }),
   );
 
   it.effect("does not infer a continuation for a legacy handoff", () => {

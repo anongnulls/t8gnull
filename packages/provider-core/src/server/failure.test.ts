@@ -45,6 +45,14 @@ it("redacts credentials and URL secrets from provider failures", () => {
   assert.notInclude(failure.message, "sk-abcdefghijklmnop");
 });
 
+it("keeps trailing punctuation when redacting URL queries and fragments", () => {
+  const failure = makeProviderFailure({
+    message:
+      "Failed (https://example.test/a?query=one#part), retry https://example.test/b?query=two!?",
+  });
+  assert.equal(failure.message, "Failed (https://example.test/a), retry https://example.test/b!?");
+});
+
 it("redacts credentials whose key names end in a credential word", () => {
   const failure = makeProviderFailure({
     code: '{"refresh_token":"code value"}',

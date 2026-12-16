@@ -150,6 +150,7 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
         title: "Linked parent",
       },
       worktreeHandoffContinuation: "skipped-submodules",
+      worktreeHandoffPreparation: { submodulesDeferred: true, setup: "withheld" },
       handoff: {
         state: "departed",
         handoffId: "handoff:fork-source",
@@ -177,6 +178,7 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
     assert.isUndefined(result.targetThread.delegatedFrom);
     assert.isUndefined(result.targetThread.handoff);
     assert.isUndefined(result.targetThread.worktreeHandoffContinuation);
+    assert.isUndefined(result.targetThread.worktreeHandoffPreparation);
     const child = makeSubagentChildThread({
       parentThread: sourceThread,
       childThreadId: ThreadId.make("thread:child"),
@@ -190,6 +192,7 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
       creationSource: "mcp",
     });
     assert.isUndefined(child.worktreeHandoffContinuation);
+    assert.isUndefined(child.worktreeHandoffPreparation);
     assert.equal(result.targetThread.historyOrigin, "v1_import");
     assert.deepEqual(result.targetThread.linkOrigin, linkOrigin);
     assert.deepEqual(result.targetThread.tags, ["private"]);

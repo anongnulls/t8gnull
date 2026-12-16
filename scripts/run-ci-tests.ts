@@ -106,6 +106,8 @@ const EXPLICIT_TEST_FILES = [
   "apps/server/src/mcp/McpInvocationContext.test.ts",
   "apps/server/src/mcp/McpSessionRegistry.test.ts",
   "apps/server/src/mcp/WorktreeMcpService.test.ts",
+  "apps/server/src/orchestration-v2/Orchestrator.worktree-handoff.test.ts",
+  "apps/server/src/orchestration-v2/ThreadForkService.test.ts",
   "apps/server/src/mcp/toolkits/worktree/handlers.test.ts",
   "apps/server/src/mcp/McpToolAccess.test.ts",
   "apps/server/src/mcp/McpToolAccess.race.test.ts",

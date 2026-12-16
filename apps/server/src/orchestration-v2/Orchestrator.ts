@@ -4828,11 +4828,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (
       command.type === "thread.metadata.update" &&
-      command.worktreeHandoffContinuation !== undefined &&
+      (command.worktreeHandoffContinuation !== undefined ||
+        command.worktreeHandoffPreparation !== undefined) &&
       (command.expectedWorktreePath !== null ||
-        !command.worktreePath ||
+        !command.worktreePath?.trim() ||
+        command.worktreeHandoffContinuation === undefined ||
         (command.worktreeHandoffContinuation === "scheduled") !==
-          (command.continuation !== undefined))
+          (command.continuation !== undefined) ||
+        (command.worktreeHandoffPreparation !== undefined &&
+          command.worktreeHandoffContinuation !== "not-requested" &&
+          command.worktreeHandoffPreparation.submodulesDeferred !==
+            (command.worktreeHandoffContinuation === "skipped-submodules")))
     ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -5582,6 +5588,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   branch: null,
                   branchPullRequest: null,
                   worktreeHandoffContinuation: undefined,
+                  worktreeHandoffPreparation: undefined,
                   updatedAt: now,
                 }
               : {}),
@@ -5626,7 +5633,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(command.branch === undefined ? {} : { branch: command.branch }),
             ...(command.worktreePath === undefined ? {} : { worktreePath: command.worktreePath }),
             ...(workspaceChanged
-              ? { worktreeHandoffContinuation: command.worktreeHandoffContinuation }
+              ? {
+                  worktreeHandoffContinuation: command.worktreeHandoffContinuation,
+                  worktreeHandoffPreparation: command.worktreeHandoffPreparation,
+                }
               : {}),
             ...(command.linkedPullRequest === undefined
               ? {}
@@ -6480,6 +6490,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projectId: command.projectId,
         worktreePath: null,
         worktreeHandoffContinuation: undefined,
+        worktreeHandoffPreparation: undefined,
         updatedAt: now,
       },
     });

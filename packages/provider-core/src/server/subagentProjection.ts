@@ -67,6 +67,7 @@ export function makeSubagentChildThread(input: {
   const {
     delegatedFrom: _delegatedFrom,
     worktreeHandoffContinuation: _worktreeHandoffContinuation,
+    worktreeHandoffPreparation: _worktreeHandoffPreparation,
     ...inherited
   } = input.parentThread;
   return {
