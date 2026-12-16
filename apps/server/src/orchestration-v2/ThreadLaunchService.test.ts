@@ -1481,11 +1481,22 @@ it.effect.each(["stable", "upstream/release"])(
     ),
 );
 
-it.effect.each(["single", "task project", "task child", "disabled", "without message"] as const)(
+const deferredCheckoutScenarios = [
+  "single",
+  "explicit temporary",
+  "generated",
+  "task generated",
+  "task project",
+  "task child",
+  "disabled",
+  "without message",
+] as const;
+
+it.effect.each(deferredCheckoutScenarios)(
   "holds preparation for deferred submodules in a %s checkout",
   (scenario) => {
     const worktreePath = "/repo-worktrees/feature";
-    const branch = "feature";
+    const branch = scenario === "explicit temporary" ? "t3/abcdef01" : "feature";
     const child = {
       name: "child",
       worktreePath: worktreePath + "/child",
@@ -1510,10 +1521,12 @@ it.effect.each(["single", "task project", "task child", "disabled", "without mes
       repositories: [child],
     };
     const task = scenario.startsWith("task");
+    const automatic = scenario.endsWith("generated");
+    const taskRename = vi.fn(() => Effect.succeed({ branch: "generated-branch" }));
     const waiting = scenario === "task child" ? child.worktreePath : worktreePath;
     let initialized = false;
     const harness = makeHarness({
-      createWorktree: (_input, options) =>
+      createWorktree: (input, options) =>
         Effect.gen(function* () {
           const progress = options?.progress;
           if (scenario === "disabled")
@@ -1522,14 +1535,16 @@ it.effect.each(["single", "task project", "task child", "disabled", "without mes
             yield* (
               progress?.onSubmodulesFinished?.({ ok: false, detail: "deferred" }) ?? Effect.void
             );
-          return { worktree: { path: worktreePath, refName: branch, headSha: "abc" } };
+          return { worktree: { path: worktreePath, refName: input.newRefName!, headSha: "abc" } };
         }),
       taskFolders: Layer.mock(TaskFolders.TaskFolders)({
         plan: () => Effect.succeed(task ? plan : null),
+        renameBranch: taskRename,
         find: () => Effect.succeed(task ? folder : null),
         checkSubmodules: (path) => Effect.succeed(path !== waiting || initialized),
         create: (input) =>
           Effect.gen(function* () {
+            yield* input.onClaimed?.(folder, input.branch) ?? Effect.void;
             const progress =
               scenario === "task child" ? input.repositoryProgress : input.projectProgress;
             yield* (
@@ -1542,7 +1557,7 @@ it.effect.each(["single", "task project", "task child", "disabled", "without mes
             );
             return {
               taskFolder: folder,
-              branch,
+              branch: input.branch,
               laidOutByProject: false,
               repositoriesStartedFromOrigin: false,
             };
@@ -1557,7 +1572,7 @@ it.effect.each(["single", "task project", "task child", "disabled", "without mes
           command: "launch:deferred",
           thread: "thread:deferred",
           ...(scenario === "without message" ? {} : { message: "Start" }),
-          workspace: { type: "worktree", baseRef: "main", branch },
+          workspace: { type: "worktree", baseRef: "main", ...(automatic ? {} : { branch }) },
         }),
       );
       if (scenario === "without message") {
@@ -1616,6 +1631,9 @@ it.effect.each(["single", "task project", "task child", "disabled", "without mes
         );
         const retried = yield* threads.getThreadProjection(threadId);
         assert.equal(retried.thread.worktreePath, worktreePath);
+        assert.equal(retried.thread.branch, automatic ? "generated-branch" : branch);
+        assert.lengthOf(taskRename.mock.calls, automatic && task ? 1 : 0);
+        assert.lengthOf(harness.renameBranch.mock.calls, automatic && !task ? 1 : 0);
         assert.equal(retried.runs[0]?.status, ready ? "starting" : "failed");
         assert.lengthOf(harness.runSetup.mock.calls, ready ? 1 : 0);
       }

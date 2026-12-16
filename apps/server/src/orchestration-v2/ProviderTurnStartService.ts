@@ -1125,6 +1125,23 @@ export const layer: Layer.Layer<
           }),
         };
       }
+      // Restoring a task member alone never authorizes project setup. The restore
+      // may have happened in a terminal or a previous turn, so recheck current
+      // members even when there is no pending setup record.
+      if (projection.thread.worktreePath !== null && projection.thread.branch !== null) {
+        const ready = yield* Effect.result(
+          requireWorktreeSubmodules(taskFolders, projection.thread.worktreePath),
+        );
+        if (ready._tag === "Failure") {
+          yield* settleStartFailure({
+            signal: "worktree-setup-failure",
+            title: "Task workspace is not ready",
+            error: ready.failure,
+            message: ready.failure.message,
+          });
+          return;
+        }
+      }
       const inheritedBackgroundResult = yield* Effect.result(
         projectionStore.getInheritedBackgroundTurnItems({
           threadId: projection.thread.id,

@@ -1201,6 +1201,7 @@ function makeLocalCommandHarness(input: {
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly recreatedBeforeDispatch?: boolean;
   readonly submodulesDeferred?: boolean;
+  readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
   readonly createdBy?: "agent" | "system";
@@ -2124,12 +2125,13 @@ function makeLocalCommandHarness(input: {
             }),
         }),
         layerWorktreeLocation(input.worktreesDir),
-        input.submodulesDeferred
-          ? Layer.mock(TaskFolders.TaskFolders)({
-              find: () => Effect.succeed(null),
-              checkSubmodules: () => Effect.succeed(false),
-            })
-          : layerNoTaskFolders,
+        input.taskFolders ??
+          (input.submodulesDeferred
+            ? Layer.mock(TaskFolders.TaskFolders)({
+                find: () => Effect.succeed(null),
+                checkSubmodules: () => Effect.succeed(false),
+              })
+            : layerNoTaskFolders),
         input.fileSystem === undefined
           ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
           : Layer.succeed(FileSystem.FileSystem, input.fileSystem),
@@ -2747,6 +2749,75 @@ effectIt.effect("stops provider startup when the setup handoff fails after recre
       { type: "error", failure: { message: expect.stringContaining("retry") } },
     ]);
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+effectIt.effect.each(["project", "member"] as const)(
+  "requires task readiness after restoring a missing %s without setup",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "task-restore-" });
+      const checkout = (name: string) => ({
+        name,
+        repositoryPath: path.join(worktreesDir, "source", name),
+        worktreePath: path.join(worktreesDir, "worktrees", name),
+      });
+      const project = checkout("project");
+      const repositories = [checkout("first"), checkout("second")];
+      const missing = scenario === "project" ? project : repositories[0]!;
+      const folder = {
+        projectId: ProjectId.make("task"),
+        root: path.dirname(project.worktreePath),
+        projectPath: project.worktreePath,
+        projectRoot: project.repositoryPath,
+        anchor: worktreesDir,
+        projectIsWorktree: true,
+        repositories,
+      };
+      for (const root of [project, ...repositories])
+        if (root !== missing)
+          yield* fileSystem.makeDirectory(root.worktreePath, { recursive: true });
+      for (const phase of ["restore", "retry", "ready"] as const) {
+        const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+        const harness = makeLocalCommandHarness({
+          text: "Continue",
+          worktreesDir,
+          worktreePath: project.worktreePath,
+          fileSystem,
+          runSetup,
+          failReadsAfterRunning: true,
+          taskFolders: Layer.mock(TaskFolders.TaskFolders)({
+            find: () => Effect.succeed(folder),
+            restore: ({ recreate }) => (phase === "restore" ? recreate(missing) : Effect.void),
+            checkSubmodules: (target) =>
+              Effect.succeed(target !== missing.worktreePath || phase === "ready"),
+          }),
+        });
+        harness.createWorktree.mockImplementation((input, options) =>
+          mockClaimedCheckout(
+            fileSystem,
+            path,
+            missing.worktreePath,
+          )(input, options).pipe(
+            Effect.tap(
+              () =>
+                options?.progress?.onSubmodulesFinished?.({ ok: false, detail: "deferred" }) ??
+                Effect.void,
+            ),
+          ),
+        );
+        yield* harness.start;
+        expect(harness.createWorktree).toHaveBeenCalledTimes(phase === "restore" ? 1 : 0);
+        expect(harness.markSetupPending).not.toHaveBeenCalled();
+        expect(runSetup).not.toHaveBeenCalled();
+        expect(harness.open).toHaveBeenCalledTimes(phase === "ready" ? 1 : 0);
+        if (phase !== "ready")
+          expect(harness.projection().turnItems).toMatchObject([
+            { type: "error", failure: { message: expect.stringContaining("submodules") } },
+          ]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 effectIt.effect.each([true, false])(

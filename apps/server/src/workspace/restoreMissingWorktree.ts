@@ -40,9 +40,12 @@ export const SUBMODULE_SETUP_REQUIRED =
 export const requireWorktreeSubmodules = Effect.fn("requireWorktreeSubmodules")(function* (
   folders: TaskFolders.TaskFolders["Service"],
   worktreePath: string,
-  projectRoot: string,
+  projectRoot?: string,
 ) {
   const task = yield* folders.find(worktreePath);
+  // A normal provider turn only checks managed task membership. Existing
+  // standalone checkouts require this check only on preparation or restoration.
+  if (!task && projectRoot === undefined) return;
   const checkouts = [
     ...(!task || task.projectIsWorktree
       ? [

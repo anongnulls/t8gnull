@@ -67,6 +67,7 @@ import {
   pinnedRemoteSettings,
   remoteSettingsPattern,
 } from "./threadCheckout.ts";
+import { countGitlinks } from "./gitlinkCount.ts";
 import { isLocalGitRemote, withLocalGit } from "./localGit.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
@@ -8781,9 +8782,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ".gitmodules",
       ]).pipe(Effect.map((entry) => entry.length > 0));
     // worktree add leaves submodules empty, potentially omitting project skills, tools or source.
-    const probe = yield* hasGitmodules(worktreePath).pipe(Effect.option);
-    if (probe._tag === "None") {
-      if ((yield* PreparingThread) && progress?.onSubmodulesFinished) {
+    const preparing = yield* PreparingThread;
+    const hasSubmodules = yield* (
+      preparing
+        ? countGitlinks(execute, worktreePath).pipe(
+            Effect.map((count) => (count === null ? null : count > 0)),
+          )
+        : hasGitmodules(worktreePath)
+    ).pipe(Effect.orElseSucceed(() => null));
+    if (hasSubmodules === null) {
+      if (preparing && progress?.onSubmodulesFinished) {
         yield* progress.onSubmodulesFinished({
           ok: false,
           detail: "Could not verify submodules. Review and initialize them separately.",
@@ -8791,7 +8799,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }
       return;
     }
-    const hasSubmodules = probe.value;
     const submoduleMode = !hasSubmodules
       ? { value: "none" as const, source: "environment" as const }
       : resolveProjectFileBackedSetting(
@@ -8831,7 +8838,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         yield* progress.onSubmodulesStarted();
       }
       // Each nested checkout has its own config which the parent cannot authorize.
-      if (yield* PreparingThread) {
+      if (preparing) {
         if (progress?.onSubmodulesFinished) {
           yield* progress.onSubmodulesFinished({
             ok: false,
@@ -9140,7 +9147,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ...args,
     ]);
     const commit = result.stdout.trim();
-    const ambiguous = result.stderr.includes(" is ambiguous");
+    // Git rejects an ambiguous direct name but accepts expressions such as HEAD~1
+    // and A...HEAD when only a constituent ref produced the warning.
+    const ambiguous = result.stderr.includes(`refname '${start}' is ambiguous`);
     if (
       ambiguous ||
       result.stderrTruncated ||

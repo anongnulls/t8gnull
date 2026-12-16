@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
@@ -31,6 +32,7 @@ import {
   type TaskFoldersTestState,
 } from "./TaskFolders.testkit.ts";
 
+const isGitCommandError = Schema.is(GitCommandError);
 const threadId = ThreadId.make("thread:task-folders");
 
 const layerFor = (state: TaskFoldersTestState, policy?: ManagedPolicyDocument) =>
@@ -850,6 +852,58 @@ it.live(
     ),
 );
 
+it.live.each([
+  "missing file",
+  "wrong path",
+  "partial",
+  "recursive",
+  "none",
+  "top-level",
+  "stale",
+] as const)("checks unmapped gitlinks in HEAD with %s", (scenario) =>
+  withHost(false, {
+    worktreeSubmodules: scenario === "none" || scenario === "top-level" ? scenario : "recursive",
+  })(() =>
+    Effect.gen(function* () {
+      const { fileSystem, path, run, repository } = yield* fixture;
+      const project = yield* repository("shop");
+      const nested = scenario === "recursive" || scenario === "top-level";
+      const target = nested ? yield* repository("shop/child") : project;
+      const addLink = (folder: string, link: string, oid: string) =>
+        run(folder, "update-index", "--add", "--cacheinfo", "160000", oid, link);
+      if (scenario !== "missing file") {
+        yield* fileSystem.writeFileString(
+          path.join(target, ".gitmodules"),
+          '[submodule "old"]\n  path = deps/old\n  url = ../old\n',
+        );
+        yield* run(target, "add", ".gitmodules");
+      }
+      if (scenario === "partial") {
+        const library = yield* repository("shop/deps/old");
+        yield* addLink(project, "deps/old", yield* run(library, "rev-parse", "HEAD"));
+      }
+      if (scenario !== "stale")
+        yield* addLink(target, "deps/lib", yield* run(target, "rev-parse", "HEAD"));
+      yield* run(target, "commit", "-m", "record dependencies");
+      if (nested) {
+        yield* fileSystem.writeFileString(
+          path.join(project, ".gitmodules"),
+          '[submodule "child"]\n  path = child\n  url = ../child\n',
+        );
+        yield* run(project, "add", ".gitmodules");
+        yield* addLink(project, "child", yield* run(target, "rev-parse", "HEAD"));
+        yield* run(project, "commit", "-m", "add child");
+      }
+      const taskFolders = yield* TaskFolders.TaskFolders;
+      assert.equal(
+        yield* taskFolders.checkSubmodules(project),
+        ["none", "top-level", "stale"].includes(scenario),
+      );
+      assert.isFalse(yield* fileSystem.exists(path.join(target, "deps/lib/.git")));
+    }),
+  ),
+);
+
 it.live("defers missing and unpopulated checkouts even without submodules", () =>
   withState(() =>
     Effect.gen(function* () {
@@ -900,6 +954,11 @@ it.live.each(["missing start", "missing sparse patterns"] as const)(
           })
           .pipe(Effect.provideService(PreparingThread, true), Effect.flip);
         if (reason === "missing sparse patterns") assert.include(error.detail, "missing-patterns");
+        else
+          assert.equal(
+            isGitCommandError(error.cause) && error.cause.operation,
+            "GitVcsDriver.createWorktree.resolveStart",
+          );
         assert.equal(
           yield* run(project, "rev-parse", "feature"),
           yield* run(project, "rev-parse", "main"),

@@ -1037,25 +1037,12 @@ const make = Effect.gen(function* () {
         }
       }
 
-      // Fail after binding so the operator can prepare this same workspace.
-      // The normal preparation failure path holds the queue and supports retry.
-      if (submodulesDeferred)
-        return yield* mapError(
-          input,
-          "provision-worktree",
-          threadId,
-        )(
-          runId === null
-            ? "Review and initialize the required submodules and complete any approved setup before sending a message."
-            : SUBMODULE_SETUP_REQUIRED,
-        );
-
       if (
         reused === undefined &&
         worktreePath !== null &&
         branch !== null &&
         initialMessage !== undefined &&
-        (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))
+        (generatedTemporaryBranch || (!submodulesDeferred && isTemporaryWorktreeBranch(branch)))
       ) {
         const oldBranch = branch;
         const worktreeCwd = worktreePath;
@@ -1162,6 +1149,21 @@ const make = Effect.gen(function* () {
         );
       } else {
         yield* stopBranchName;
+      }
+
+      // Finish the original automatic rename before reporting deferral. Retries reuse
+      // the recorded branch and must never rename a different checkout.
+      if (submodulesDeferred) {
+        if (branchRename !== null) yield* Fiber.join(branchRename);
+        return yield* mapError(
+          input,
+          "provision-worktree",
+          threadId,
+        )(
+          runId === null
+            ? "Review and initialize the required submodules and complete any approved setup before sending a message."
+            : SUBMODULE_SETUP_REQUIRED,
+        );
       }
 
       if (runId !== null && worktreePath !== null) {

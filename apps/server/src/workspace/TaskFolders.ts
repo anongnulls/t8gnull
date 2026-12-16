@@ -52,6 +52,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { countGitlinks } from "../vcs/gitlinkCount.ts";
 import { PreparingThread } from "../vcs/threadCheckout.ts";
 import {
   removeEmptyDirectory,
@@ -1279,7 +1280,7 @@ const make = Effect.gen(function* () {
           T3_PROJECT_FILE_NAME,
         ))?.split("\0");
         if (!files) return false;
-        if (!recursive || !files.includes(".gitmodules")) continue;
+        if (!recursive) continue;
         if (cwd === root) {
           const current = yield* settings.getSettings;
           const project = hasProjectSettingsOverrides(current)
@@ -1303,8 +1304,12 @@ const make = Effect.gen(function* () {
           recursive = mode === "recursive";
         }
 
-        // A stale declaration with no gitlink does not represent a dependency. Only follow
-        // literal paths returned by Git and reject links out of the parent checkout.
+        // Enumerate HEAD independently of .gitmodules. A missing mapping cannot
+        // turn an unavailable dependency into a checkout ready for setup.
+        const expected = yield* countGitlinks(gitDriver.execute, cwd);
+        if (expected === null) return false;
+        if (expected === 0) continue;
+        if (!files.includes(".gitmodules")) return false;
         const modules = yield* read(
           "config",
           "--no-includes",
@@ -1320,12 +1325,22 @@ const make = Effect.gen(function* () {
             ? [record.slice(newline + 1)]
             : [];
         });
-        if (!paths.length) continue;
+        if (!paths.length) return false;
         const links = yield* read("--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", ...paths);
         if (links === null) return false;
+        // A stale declaration without a gitlink is harmless. Only count distinct,
+        // exact matches and reject links out of the parent checkout.
+        const mapped = new Set(paths);
+        const children = new Set<string>();
         for (const entry of links.split("\0")) {
           if (!entry.startsWith("160000 ")) continue;
-          const child = path.resolve(cwd, entry.slice(entry.indexOf("\t") + 1));
+          const relative = entry.slice(entry.indexOf("\t") + 1);
+          if (!mapped.has(relative)) return false;
+          children.add(relative);
+        }
+        if (children.size !== expected) return false;
+        for (const relative of children) {
+          const child = path.resolve(cwd, relative);
           if (
             child === cwd ||
             !isWithinRoot(path, child, cwd) ||

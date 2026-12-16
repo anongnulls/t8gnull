@@ -48,6 +48,7 @@ import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as ServerConfig from "../config.ts";
 import { isNonRepositoryGitStderr, makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { countGitlinks } from "./gitlinkCount.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import {
   PreparingThread,
@@ -7452,7 +7453,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       ),
     );
 
-    it.effect.each(["HEAD", "base...HEAD"] as const)(
+    it.effect.each(["HEAD", "base"] as const)(
       "refuses an ambiguous worktree start before creating a branch (%s)",
       (refName) =>
         Effect.gen(function* () {
@@ -7461,8 +7462,12 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           yield* initRepoWithCommit(cwd);
           yield* git(cwd, ["branch", "base"]);
           yield* git(cwd, ["commit", "--allow-empty", "-m", "later"]);
-          yield* git(cwd, ["update-ref", "refs/heads/HEAD", "base"]);
-          if (refName !== "HEAD") yield* git(cwd, ["config", "core.warnAmbiguousRefs", "false"]);
+          if (refName === "HEAD") {
+            yield* git(cwd, ["update-ref", "refs/heads/HEAD", "base"]);
+          } else {
+            yield* git(cwd, ["tag", "base"]);
+            yield* git(cwd, ["config", "core.warnAmbiguousRefs", "false"]);
+          }
           const driver = yield* GitVcsDriver.GitVcsDriver;
           const result = yield* driver
             .createWorktree({ cwd, path, refName, newRefName: "feature" })
@@ -7478,7 +7483,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
 
     it.effect.each([
       "moving remote",
-      "qualified HEAD",
+      "refs/heads/HEAD",
+      "HEAD~1",
+      "HEAD^",
+      "base...HEAD",
       "tag",
       "previous checkout",
       "commit search",
@@ -7499,9 +7507,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             yield* git(cwd, ["remote", "add", "origin", cwd]);
             yield* git(cwd, ["update-ref", "refs/remotes/origin/base", first]);
             refName = "origin/base";
-          } else if (scenario === "qualified HEAD") {
-            refName = "refs/heads/HEAD";
-            yield* git(cwd, ["update-ref", refName, first]);
+          } else if (scenario === "merge base") {
+            refName = "base...HEAD";
           } else if (scenario === "tag") {
             yield* git(cwd, ["tag", "-a", "release", "-m", "release", first]);
             refName = "release";
@@ -7512,7 +7519,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           } else if (scenario === "commit search") {
             refName = ":/chosen start";
           } else {
-            refName = "base...HEAD";
+            yield* git(cwd, ["update-ref", "refs/heads/HEAD", first]);
+            refName = scenario;
           }
           const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
           let advanced = false;
@@ -8222,6 +8230,83 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             );
           }
         }).pipe(withGitFileProtocol),
+    );
+
+    it.effect.each(["empty", "stale", "undeclared"] as const)(
+      "checks committed gitlinks during thread preparation (%s)",
+      (scenario) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          if (scenario === "undeclared") {
+            // The gitlink comes after the captured output limit and has no .gitmodules entry.
+            const blob = yield* git(cwd, ["rev-parse", "HEAD:README.md"]);
+            const commit = yield* git(cwd, ["rev-parse", "HEAD"]);
+            const files = Array.from({ length: 600 }, (_, i) => `100644 ${blob}\tfile-${i}\n`);
+            NodeChildProcess.execFileSync("git", ["update-index", "--add", "--index-info"], {
+              cwd,
+              input: files.join("") + `160000 ${commit}\tz/shared\n`,
+            });
+          } else {
+            yield* writeTextFile(
+              cwd,
+              ".gitmodules",
+              scenario === "empty" ? "" : '[submodule "old"]\npath = old\nurl = ../old\n',
+            );
+            yield* git(cwd, ["add", ".gitmodules"]);
+          }
+          yield* git(cwd, ["commit", "-m", "record project layout"]);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const events: string[] = [];
+          yield* driver
+            .createWorktree(
+              {
+                cwd,
+                refName: initialBranch,
+                path: NodePath.join(yield* makeTmpDir(), "project"),
+                newRefName: "feature",
+              },
+              {
+                progress: {
+                  onSubmodulesStarted: () =>
+                    Effect.sync(() => {
+                      events.push("started");
+                    }),
+                  onSubmodulesFinished: ({ ok }) =>
+                    Effect.sync(() => {
+                      events.push(ok ? "ready" : "deferred");
+                    }),
+                },
+              },
+            )
+            .pipe(Effect.provideService(PreparingThread, true));
+          assert.deepEqual(events, scenario === "undeclared" ? ["started", "deferred"] : []);
+        }),
+    );
+
+    it.effect("counts nested gitlinks when Git lacks ls-tree --format", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const commit = yield* git(cwd, ["rev-parse", "HEAD"]);
+        for (const path of ["lib/first", "second"]) {
+          yield* git(cwd, ["update-index", "--add", "--cacheinfo", `160000,${commit},${path}`]);
+        }
+        yield* git(cwd, ["commit", "-m", "record gitlinks"]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        // Reproduce an older Git's unknown-option exit without requiring a second installation.
+        const count = yield* countGitlinks(
+          (input) =>
+            driver.execute({
+              ...input,
+              args: input.args.map((arg) =>
+                arg.startsWith("--format=") ? "--unknown-format" : arg,
+              ),
+            }),
+          cwd,
+        );
+        assert.equal(count, 2);
+      }),
     );
 
     it.effect("reports unknown submodule readiness when the thread cannot inspect HEAD", () =>
