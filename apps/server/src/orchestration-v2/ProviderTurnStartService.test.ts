@@ -421,6 +421,13 @@ effectIt.effect.each([
   "verified recovery",
   "wrong branch",
   "changed branch",
+  "changed task branch",
+  "removed task member",
+  "replacement during handoff",
+  "both markers fail",
+  "replacement after both fail",
+  "renamed after both fail",
+  "renamed after server failure",
   "setup handoff",
   "failed identity",
   "failed resume handoff",
@@ -446,7 +453,13 @@ effectIt.effect.each([
       worktreePath,
       branch: "feature",
     };
+    const bothFail =
+      scenario === "both markers fail" ||
+      scenario === "replacement after both fail" ||
+      scenario === "renamed after both fail";
     const task =
+      scenario === "changed task branch" ||
+      scenario === "removed task member" ||
       scenario === "verified recovery" ||
       scenario === "retry task partial" ||
       scenario === "interrupted task retry";
@@ -472,6 +485,10 @@ effectIt.effect.each([
         Layer.mergeAll(
           Layer.succeed(FileSystem.FileSystem, {
             ...fs,
+            writeFileString: (target, contents, options) =>
+              bothFail && target === path.join(admin, "t3-submodules-pending")
+                ? failure("writeFileString")
+                : fs.writeFileString(target, contents, options),
             makeDirectory: (target, options) =>
               failServer && target === path.join(base, "pending-worktree-setup")
                 ? failure("makeDirectory")
@@ -554,8 +571,18 @@ effectIt.effect.each([
                   .pipe(Effect.orDie);
                 yield* fs.writeFileString(path.join(admin, "index"), "").pipe(Effect.orDie);
                 yield* options?.progress?.onWorktreeClaimed?.(worktreePath) ?? Effect.void;
+                if (scenario === "replacement during handoff") {
+                  yield* fs.rename(worktreePath, worktreePath + ".old").pipe(Effect.orDie);
+                  yield* fs.makeDirectory(worktreePath).pipe(Effect.orDie);
+                  yield* fs
+                    .writeFileString(path.join(worktreePath, ".git"), "gitdir: " + admin + "\n")
+                    .pipe(Effect.orDie);
+                }
                 failServer =
-                  scenario === "no server marker" || scenario === "replacement after write failure";
+                  bothFail ||
+                  scenario === "renamed after server failure" ||
+                  scenario === "no server marker" ||
+                  scenario === "replacement after write failure";
                 failLookup = scenario === "setup handoff";
                 failIdentity = scenario === "failed identity";
                 return {} as never;
@@ -566,6 +593,58 @@ effectIt.effect.each([
     );
     const rebuild = () => ThreadWorktreeRestore.pipe(Effect.provide(restoreLayer));
     const first = yield* rebuild();
+    if (scenario === "replacement during handoff") {
+      const result = yield* first.restore(thread).pipe(Effect.result);
+      expect(result._tag).toBe("Failure");
+      const restarted = yield* rebuild();
+      const manual = yield* restarted.pendingSetup(thread).pipe(Effect.flip);
+      expect(manual.message).toContain("manually");
+      yield* fs.remove(manual.marker!);
+      yield* restarted.restore(thread);
+      expect(yield* restarted.pendingSetup(thread)).toBeUndefined();
+      return;
+    }
+    if (bothFail || scenario === "renamed after server failure") {
+      const error = yield* first.restore(thread).pipe(Effect.flip);
+      expect(error._tag).toBe("WorktreeSetupHandoffError");
+      expect(yield* fs.exists(path.join(admin, "t3-submodules-pending"))).toBe(!bothFail);
+      expect(yield* fs.exists(path.join(base, "pending-worktree-setup"))).toBe(false);
+      if (bothFail) {
+        expect((yield* first.pendingSetup(thread).pipe(Effect.flip)).marker).toBeUndefined();
+      }
+      failServer = false;
+      if (scenario === "replacement after both fail") {
+        yield* fs.rename(worktreePath, worktreePath + ".old");
+        yield* fs.makeDirectory(worktreePath);
+        yield* fs.writeFileString(path.join(worktreePath, ".git"), "gitdir: " + admin + "\n");
+        yield* first.restore(thread);
+        expect(yield* first.pendingSetup(thread)).toBeUndefined();
+        return;
+      }
+      if (scenario === "renamed after both fail" || scenario === "renamed after server failure") {
+        yield* fs.writeFileString(path.join(admin, "HEAD"), "ref: refs/heads/renamed\n");
+        const service = bothFail ? first : yield* rebuild();
+        const manual = yield* service
+          .restore(thread)
+          .pipe(Effect.andThen(service.pendingSetup(thread)), Effect.flip);
+        if (manual._tag !== "WorktreeSetupHandoffError") throw manual;
+        expect(manual.message).toContain("manually");
+        yield* fs.remove(manual.marker!);
+        for (const restored of [service, yield* rebuild()]) {
+          yield* restored.restore(thread);
+          expect(yield* restored.pendingSetup(thread)).toBeUndefined();
+        }
+        return;
+      }
+      yield* first.restore(thread);
+      expect(yield* first.pendingSetup(thread)).toMatchObject({ worktreePath });
+      const restarted = yield* rebuild();
+      expect(yield* restarted.pendingSetup(thread)).toMatchObject({ worktreePath });
+      yield* restarted.setupDone(worktreePath);
+      yield* first.restore(thread);
+      expect(yield* first.pendingSetup(thread)).toBeUndefined();
+      return;
+    }
     if (
       scenario === "setup handoff" ||
       scenario === "failed identity" ||
@@ -737,8 +816,23 @@ effectIt.effect.each([
     }
     yield* first.restore(thread).pipe(Effect.flip);
     yield* fs.writeFileString(path.join(admin, "index"), "");
-    if (scenario === "changed branch") yield* branch("other");
+    if (scenario === "changed branch" || scenario === "changed task branch") yield* branch("other");
+    if (scenario === "removed task member") repositories.pop();
     const next = yield* rebuild();
+    if (
+      scenario === "changed branch" ||
+      scenario === "changed task branch" ||
+      scenario === "removed task member"
+    ) {
+      const manual = yield* next.pendingSetup(thread).pipe(Effect.flip);
+      expect(manual.message).toContain("manually");
+      // Undoing a rename cannot reauthorize setup after manual handoff.
+      yield* branch("feature");
+      yield* next.runSetupOnce(worktreePath, Effect.die("unexpected setup")).pipe(Effect.flip);
+      yield* fs.remove(manual.marker!);
+      expect(yield* (yield* rebuild()).pendingSetup(thread)).toBeUndefined();
+      return;
+    }
     if (!task) {
       expect(yield* next.pendingSetup(thread)).toBeUndefined();
       return;
@@ -749,7 +843,7 @@ effectIt.effect.each([
     expect(yield* next.pendingSetup(thread)).toMatchObject({ worktreePath });
     yield* fs.rename(child, child + ".saved");
     yield* fs.makeDirectory(child);
-    expect(yield* next.pendingSetup(thread)).toBeUndefined();
+    expect((yield* next.pendingSetup(thread).pipe(Effect.flip)).message).toContain("manually");
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 

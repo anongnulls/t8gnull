@@ -1701,6 +1701,7 @@ describe("pullCurrentBranch", () => {
   it.effect.each([
     "unmodified filter",
     "optional rollback",
+    "mode mismatch",
     "retention failure",
     "rollback refusal",
     "ref-lock rollback",
@@ -1711,23 +1712,26 @@ describe("pullCurrentBranch", () => {
       const cwd = yield* makeTmpDir();
       yield* initRepoWithCommit(cwd);
       const optional = scenario === "optional rollback";
+      const changedMode = scenario === "mode mismatch";
+      if (changedMode && (yield* HostProcess.Platform) === "win32") return;
       yield* git(cwd, ["config", "filter.test.required", String(!optional)]);
       yield* git(cwd, ["config", "filter.test.smudge", optional ? "sed s/STORE/WORK/" : "cat"]);
       yield* git(cwd, ["config", "filter.test.clean", optional ? "sed s/WORK/STORE/" : "cat"]);
       yield* writeTextFile(
         cwd,
         ".gitattributes",
-        scenario === "retention failure" ? "" : "asset filter=test\n",
+        changedMode || scenario === "retention failure" ? "" : "asset filter=test\n",
       );
       yield* writeTextFile(cwd, "asset", optional ? "WORK" : "preserve");
       yield* writeTextFile(cwd, "plain", "original");
       yield* git(cwd, ["add", "."]);
+      if (changedMode) yield* git(cwd, ["update-index", "--chmod=+x", "asset"]);
       yield* git(cwd, ["commit", "-m", "original"]);
       const original = yield* git(cwd, ["rev-parse", "HEAD"]);
       if (scenario === "retention failure") {
         yield* git(cwd, ["checkout", "--detach", "HEAD^"]);
         yield* git(cwd, ["update-ref", "refs/t8gnull/pre-refresh/child", "HEAD"]);
-      } else if (optional || scenario === "rollback refusal") {
+      } else if (optional || changedMode || scenario === "rollback refusal") {
         yield* git(cwd, ["rm", "asset"]);
       }
       yield* writeTextFile(cwd, "plain", "updated");
@@ -1735,6 +1739,10 @@ describe("pullCurrentBranch", () => {
       yield* git(cwd, ["commit", "-m", "updated"]);
       const targetCommit = yield* git(cwd, ["rev-parse", "HEAD"]);
       yield* git(cwd, ["checkout", "--detach", original]);
+      if (changedMode) {
+        yield* git(cwd, ["config", "core.filemode", "false"]);
+        NodeFS.chmodSync(NodePath.join(cwd, "asset"), 0o644);
+      }
       if (optional) {
         assert.equal(yield* fs.readFileString(cwd + "/asset"), "WORK");
         assert.equal(yield* git(cwd, ["show", "HEAD:asset"]), "STORE");
@@ -1749,15 +1757,22 @@ describe("pullCurrentBranch", () => {
         assert.include((yield* refresh.pipe(Effect.flip)).detail, "Git 2.42");
         return;
       }
-      if (optional || scenario === "rollback refusal" || scenario === "ref-lock rollback") {
+      if (
+        optional ||
+        changedMode ||
+        scenario === "rollback refusal" ||
+        scenario === "ref-lock rollback"
+      ) {
         const lock = NodePath.join(cwd, ".git", "HEAD.lock");
         NodeFS.writeFileSync(lock, "");
         const error = yield* refresh.pipe(Effect.flip);
+        if (changedMode)
+          assert.equal(NodeFS.statSync(NodePath.join(cwd, "asset")).mode & 0o7777, 0o644);
         if (optional) assert.equal(yield* fs.readFileString(cwd + "/asset"), "WORK");
         assert.equal(yield* fs.readFileString(cwd + "/plain"), "original");
         assert.equal(
           error.operation,
-          optional || scenario === "rollback refusal"
+          optional || changedMode || scenario === "rollback refusal"
             ? "GitVcsDriver.refreshCheckedOutBranch.move"
             : "GitVcsDriver.refreshCheckedOutBranch.moveRef",
         );
@@ -1780,6 +1795,9 @@ describe("pullCurrentBranch", () => {
   it.effect.each([
     "irrelevant case",
     "disabled system attributes with tracing",
+    "01",
+    "+1",
+    "1k",
     "global BOM",
     "ignored BOM",
     "system failure",
@@ -1885,7 +1903,9 @@ describe("pullCurrentBranch", () => {
                   GIT_TRACE_PERFORMANCE: "1",
                   GIT_TRACE_SETUP: "1",
                 }
-              : host,
+              : ["01", "+1", "1k"].includes(scenario)
+                ? { ...host, GIT_ATTR_NOSYSTEM: scenario }
+                : host,
           ),
         );
         if (!gitAtLeast(42)) {
@@ -7195,6 +7215,119 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
   });
 
   describe("worktree operations", () => {
+    it.effect.each([
+      "new",
+      "resumed",
+      "changed before prepare",
+      "changed new branch",
+      "checkout failed",
+      "unsupported transaction",
+    ] as const)("holds the verified branch through checkout and claim (%s)", (scenario) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const path = NodePath.join(yield* makeTmpDir(), "linked");
+          yield* initRepoWithCommit(cwd);
+          const first = yield* git(cwd, ["rev-parse", "HEAD"]);
+          const newBranch = scenario === "changed new branch";
+          if (!newBranch) yield* git(cwd, ["branch", "feature"]);
+          yield* writeTextFile(cwd, "updated", "new");
+          yield* git(cwd, ["add", "."]);
+          yield* git(cwd, ["commit", "-m", "advance"]);
+          const second = yield* git(cwd, ["rev-parse", "HEAD"]);
+          const resumeRegistration = scenario !== "new" && !newBranch;
+          if (resumeRegistration)
+            yield* git(cwd, ["worktree", "add", "--no-checkout", path, "feature"]);
+          const marker = NodePath.join(cwd, ".git", "ref-hook-ran");
+          const hook = NodePath.join(cwd, ".git/hooks/reference-transaction");
+          NodeFS.writeFileSync(
+            hook,
+            '#!/bin/sh\ntouch "$(git rev-parse --git-common-dir)/ref-hook-ran"\n',
+            { mode: 0o755 },
+          );
+          const attempts: Array<number | null> = [];
+          const advance = () => {
+            attempts.push(
+              NodeChildProcess.spawnSync(
+                "git",
+                [
+                  "-c",
+                  "core.hooksPath=/dev/null",
+                  "update-ref",
+                  "refs/heads/feature",
+                  second,
+                  first,
+                ],
+                { cwd },
+              ).status,
+            );
+          };
+          const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (ChildProcess.isStandardCommand(command)) {
+                if (command.args.includes("update-ref") && command.args.includes("--stdin")) {
+                  if (scenario === "changed before prepare" || newBranch) advance();
+                  if (scenario === "unsupported transaction")
+                    return makeFailedHandle("unsupported");
+                }
+                if (command.args.at(-1) === "checkout") {
+                  advance();
+                  if (scenario === "checkout failed") return makeFailedHandle("checkout failed");
+                }
+              }
+              return yield* delegate.spawn(command);
+            }),
+          );
+          const driver = yield* makeGitVcsDriverCore().pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          );
+          const checkout = driver
+            .createWorktree(
+              {
+                cwd,
+                path,
+                ...(newBranch ? { refName: first, newRefName: "feature" } : { refName: "feature" }),
+              },
+              {
+                resumeRegistration,
+                progress: { onWorktreeClaimed: () => Effect.sync(advance) },
+              },
+            )
+            .pipe(Effect.provideService(PreparingThread, true));
+          if (newBranch) {
+            yield* checkout.pipe(Effect.flip);
+            assert.deepEqual(attempts, [0]);
+            assert.equal(yield* git(cwd, ["rev-parse", "feature"]), second);
+          } else if (scenario === "checkout failed" || scenario === "unsupported transaction") {
+            const error = yield* checkout.pipe(Effect.flip);
+            if (scenario === "unsupported transaction") assert.include(error.detail, "Git 2.27");
+            assert.lengthOf(attempts, scenario === "checkout failed" ? 1 : 0);
+            advance();
+            assert.equal(attempts.at(-1), 0);
+          } else if (scenario === "changed before prepare") {
+            yield* checkout.pipe(Effect.flip);
+            assert.deepEqual(attempts, [0]);
+            assert.deepEqual(NodeFS.readdirSync(path), [".git"]);
+            assert.isFalse(
+              NodeFS.existsSync(
+                NodePath.join(yield* git(path, ["rev-parse", "--absolute-git-dir"]), "index"),
+              ),
+            );
+          } else {
+            yield* checkout;
+            assert.equal(yield* git(path, ["status", "--porcelain"]), "");
+            assert.equal(yield* git(path, ["rev-parse", "HEAD"]), first);
+            assert.lengthOf(attempts, 2);
+            for (const result of attempts) assert.isAbove(result ?? 0, 0);
+            advance();
+            assert.equal(attempts.at(-1), 0);
+          }
+          assert.isFalse(NodeFS.existsSync(marker));
+        }),
+      ),
+    );
+
     it.effect.each([
       "wrong repository",
       "wrong branch",

@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   DEFAULT_TERMINAL_ID,
   GitCommandError,
+  TaskFolderError,
   TERMINAL_BRACKETED_PASTE_START,
   TERMINAL_BRACKETED_PASTE_END,
   type TerminalWriteInput,
@@ -559,6 +560,7 @@ it.layer(
     { method: "attach", location: "managed" },
     { method: "open", location: "subdirectory" },
     { method: "open", location: "unfinished" },
+    { method: "open", location: "renamed" },
     { method: "open", location: "unmanaged" },
     { method: "open", location: "no-worktree" },
   ] as const)(
@@ -635,7 +637,7 @@ it.layer(
             ).pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, recover)),
           ),
         );
-        if (location === "unfinished") {
+        if (location === "unfinished" || location === "renamed") {
           yield* fs.makeDirectory(cwd, { recursive: true });
           const admin = path.join(baseDir, ".git", "worktrees", "feature");
           yield* fs.makeDirectory(admin, { recursive: true });
@@ -672,6 +674,13 @@ it.layer(
           expect(yield* pendingSetup(thread)).toBeUndefined();
           yield* fs.writeFileString(path.join(admin, "index"), "");
           expect(yield* pendingSetup(thread)).toMatchObject({ worktreePath });
+          if (location === "renamed") {
+            yield* fs.writeFileString(path.join(admin, "HEAD"), "ref: refs/heads/renamed\n");
+            const refused = yield* pendingSetup(thread).pipe(Effect.flip);
+            assert.equal(refused._tag, "WorktreeSetupHandoffError");
+            assert.isString(refused.marker);
+            return;
+          }
           // A replacement may reuse both the checkout path and Git's admin directory name.
           yield* fs.rename(worktreePath, worktreePath + ".saved");
           yield* fs.makeDirectory(worktreePath);
@@ -791,12 +800,17 @@ it.layer(
         yield* fs.rename(child, child + ".saved");
         yield* fs.makeDirectory(cwd, { recursive: true });
         yield* fs.writeFileString(path.join(child, ".git"), `gitdir: ${admin}\n`);
-        expect(yield* restore.pendingSetup(thread)).toBeUndefined();
+        const refused = yield* restore.pendingSetup(thread).pipe(Effect.flip);
+        assert.equal(refused._tag, "WorktreeSetupHandoffError");
+        assert.isString(refused.marker);
         let setups = 0;
-        yield* restore.runSetupOnce(
-          worktreePath,
-          Effect.sync(() => setups++),
-        );
+        const blocked = yield* restore
+          .runSetupOnce(
+            worktreePath,
+            Effect.sync(() => setups++),
+          )
+          .pipe(Effect.flip);
+        assert.equal(blocked._tag, "WorktreeSetupHandoffError");
         assert.equal(setups, 0);
       }),
   );
@@ -851,7 +865,7 @@ it.layer(
       }),
   );
 
-  it.effect.each(["root", "child", "alias", "broken", "missing"] as const)(
+  it.effect.each(["root", "child", "alias", "broken", "missing", "sibling"] as const)(
     "resolves the requested checkout without depending on unrelated siblings (%s)",
     (target) =>
       Effect.gen(function* () {
@@ -859,14 +873,15 @@ it.layer(
         const path = yield* Path.Path;
         const { manager, ptyAdapter, baseDir } = yield* createManager();
         const root = path.join(baseDir, "task");
-        const child = path.join(root, "child");
+        const child = path.join(target === "sibling" ? baseDir : root, "child");
+        if (target === "sibling") yield* fs.symlink(root, root);
         const broken = path.join(root, "loop");
         const missing = path.join(child, "missing");
         const sub = path.join(child, "sub");
         const link = path.join(baseDir, "link");
         yield* fs.makeDirectory(sub, { recursive: true });
         yield* fs.symlink(sub, link);
-        yield* fs.symlink(broken, broken);
+        if (target !== "sibling") yield* fs.symlink(broken, broken);
         const projectId = ProjectId.make("project-1");
         const find = vi.fn(() =>
           Effect.succeed({
@@ -899,9 +914,14 @@ it.layer(
             ),
           ),
         );
-        const cwd = { alias: path.sep === "/" ? link + "/.." : link, root, child, broken, missing }[
-          target
-        ];
+        const cwd = {
+          alias: path.sep === "/" ? link + "/.." : link,
+          root,
+          child,
+          broken,
+          missing,
+          sibling: sub,
+        }[target];
         const launch = prepare(openInput({ cwd })).pipe(
           Effect.flatMap(({ input, recover }) =>
             manager
@@ -922,6 +942,116 @@ it.layer(
         assert.equal(ptyAdapter.spawnInputs.length, 1);
         if (target === "root") expect(find).not.toHaveBeenCalled();
       }),
+  );
+
+  it.effect.each(["registry", "projection"] as const)(
+    "allows an unchanged live terminal to reopen without a %s lookup",
+    (failure) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { manager, ptyAdapter, baseDir } = yield* createManager();
+        const root = path.join(baseDir, "task");
+        const cwd = path.join(root, "src");
+        yield* fs.makeDirectory(cwd, { recursive: true });
+        const alias = path.join(baseDir, "alias");
+        yield* fs.symlink(cwd, alias);
+        let offline = false;
+        const failed = new TaskFolderError({ operation: "read", detail: "lookup unavailable" });
+        const find = vi.fn(() =>
+          offline && failure === "registry" ? Effect.fail(failed) : Effect.succeed(null),
+        );
+        const lookup = vi.fn(() =>
+          offline && failure === "projection"
+            ? Effect.fail(failed)
+            : Effect.succeed({
+                id: ThreadId.make("thread-1"),
+                projectId: ProjectId.make("project-1"),
+                worktreePath: root,
+                branch: "feature",
+              }),
+        );
+        const prepare = yield* makePrepareTerminalLaunch(lookup).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(TaskFolders.TaskFolders)({ find }),
+              Layer.mock(ThreadWorktreeRestore)({}),
+            ),
+          ),
+        );
+        const open = (options: Partial<TerminalOpenInput> = {}) =>
+          prepare(
+            openInput({ cwd, worktreePath: null, env: { TERM_TEST: "initial" }, ...options }),
+          ).pipe(
+            Effect.flatMap(({ input, recover }) =>
+              manager
+                .open(input)
+                .pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, recover)),
+            ),
+          );
+        const session = yield* open();
+        offline = true;
+        find.mockClear();
+        lookup.mockClear();
+        assert.equal((yield* open({ cols: 130 })).pid, session.pid);
+        assert.equal((yield* open({ cwd: alias })).pid, session.pid);
+        expect(find).not.toHaveBeenCalled();
+        expect(lookup).not.toHaveBeenCalled();
+        expect(ptyAdapter.processes[0]?.resizeCalls).toContainEqual({ cols: 130, rows: 24 });
+        // Retargeting the alias or changing launch settings requires a fresh check
+        // before any action can stop the existing PTY.
+        const other = path.join(root, "other");
+        yield* fs.makeDirectory(other);
+        yield* fs.remove(alias);
+        yield* fs.symlink(other, alias);
+        for (const changed of [
+          { cwd: alias },
+          { env: { TERM_TEST: "changed" } },
+          { worktreePath: other },
+        ]) {
+          const error = yield* open(changed).pipe(Effect.flip);
+          assert.equal(error._tag, "TerminalCwdStatError");
+        }
+        assert.deepEqual(ptyAdapter.processes[0]?.killSignals, []);
+        const exited = yield* Deferred.make<void>();
+        const unsubscribe = yield* manager.subscribe((event) =>
+          event.type === "exited"
+            ? Deferred.succeed(exited, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+        ptyAdapter.processes[0]?.emitExit({ exitCode: 0, signal: 0 });
+        yield* Deferred.await(exited);
+        assert.equal((yield* open().pipe(Effect.flip))._tag, "TerminalCwdStatError");
+        assert.equal(ptyAdapter.spawnInputs.length, 1);
+      }),
+  );
+
+  it.effect("distinguishes projection failure from an unmanaged terminal on launch", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { manager, ptyAdapter, baseDir } = yield* createManager();
+      const cwd = path.join(baseDir, "registered");
+      yield* fs.makeDirectory(cwd);
+      yield* fs.writeFileString(path.join(cwd, ".git"), "gitdir: ../admin\n");
+      let offline = true;
+      const prepare = yield* makePrepareTerminalLaunch(() =>
+        offline ? Effect.fail("read failed") : Effect.succeed(null),
+      ).pipe(
+        Effect.provide(Layer.mergeAll(layerNoTaskFolders, Layer.mock(ThreadWorktreeRestore)({}))),
+      );
+      const { input, recover } = yield* prepare(openInput({ cwd }));
+      const attach = manager
+        .attachOutputStream(input, "viewer")
+        .pipe(Stream.provideService(TerminalManager.TerminalCwdRecovery, recover), Stream.runHead);
+      const error = yield* attach.pipe(Effect.flip);
+      assert.equal(error._tag, "TerminalCwdStatError");
+      assert.equal(ptyAdapter.spawnInputs.length, 0);
+      offline = false;
+      yield* attach;
+      assert.equal(ptyAdapter.spawnInputs.length, 1);
+    }),
   );
 
   it.effect("spawns lazily and reuses running terminal per thread", () =>

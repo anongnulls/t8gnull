@@ -187,6 +187,7 @@ export const checkoutSnapshot = Effect.fn("checkoutSnapshot")(function* (
     if (yield* fs.exists(file)) yield* fs.copyFile(file, path.join(dir, "info", name));
   }
   return {
+    head,
     settings,
     env: {
       GIT_DIR: dir,
@@ -206,7 +207,7 @@ export const checkoutSnapshot = Effect.fn("checkoutSnapshot")(function* (
 // including a last-component symlink or FIFO substituted before open.
 async function stableRead<T>(
   file: string,
-  read: (handle: NodeFS.promises.FileHandle) => Promise<T>,
+  read: (handle: NodeFS.promises.FileHandle, mode: bigint) => Promise<T>,
 ) {
   const initial = await NodeFS.promises.lstat(file, { bigint: true });
   if (!initial.isFile()) throw new Error("Expected a regular checkout file");
@@ -222,7 +223,7 @@ async function stableRead<T>(
       info.mtimeNs === initial.mtimeNs &&
       info.ctimeNs === initial.ctimeNs;
     if (!matches(await handle.stat({ bigint: true }))) throw new Error("Checkout file replaced");
-    const result = await read(handle);
+    const result = await read(handle, initial.mode & 0o7777n);
     if (!matches(await NodeFS.promises.lstat(file, { bigint: true })))
       throw new Error("Checkout file changed");
     return result;
@@ -232,8 +233,9 @@ async function stableRead<T>(
 }
 
 const sameContents = (trial: string, live: string) =>
-  stableRead(trial, (expected) =>
-    stableRead(live, async (current) => {
+  stableRead(trial, (expected, restoredMode) =>
+    stableRead(live, async (current, originalMode) => {
+      if (restoredMode !== originalMode) return false;
       const buffer = Buffer.alloc(64 * 1024);
       const stream = expected.createReadStream({ autoClose: false, highWaterMark: buffer.length });
       for await (const chunk of stream) {
@@ -312,7 +314,6 @@ export const checkoutAttributes = Effect.fn("checkoutAttributes")(function* (
   env: NodeJS.ProcessEnv & { GIT_DIR: string; GIT_WORK_TREE: string },
   from: string,
   to: string,
-  systemAttributesDisabled: boolean,
 ) {
   const global = path.join(env.GIT_DIR, "global-attributes");
   yield* fs.writeFileString(global, "");
@@ -329,14 +330,31 @@ export const checkoutAttributes = Effect.fn("checkoutAttributes")(function* (
       GIT_TRACE2_PERF: "0",
     });
     if (
-      (key === "GIT_ATTR_GLOBAL" || systemAttributesDisabled) &&
       resolved.exitCode === 1 &&
       !resolved.stdout &&
       !resolved.stderr &&
       !resolved.stdoutTruncated &&
       !resolved.stderrTruncated
-    )
+    ) {
+      if (key === "GIT_ATTR_SYSTEM") {
+        // Git accepts booleans such as +1, 01 and 1k. Use its parser and
+        // reject a failed lookup unless the caller explicitly disabled it.
+        const disabled = yield* probe([
+          "--config-env=thread.noSystemAttributes=GIT_ATTR_NOSYSTEM",
+          "config",
+          "--bool",
+          "--get",
+          "thread.noSystemAttributes",
+        ]);
+        if (
+          disabled.exitCode !== 0 ||
+          disabled.stdoutTruncated ||
+          disabled.stdout.trim() !== "true"
+        )
+          return null;
+      }
       continue;
+    }
     const file = resolved.stdout.replace(/\n$/, "");
     if (resolved.exitCode !== 0 || resolved.stdoutTruncated || !file || /[\r\n\uFFFD]/.test(file))
       return null;

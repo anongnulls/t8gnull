@@ -1801,29 +1801,42 @@ const websocketFixture = Effect.fnUntraced(function* (
   return origin;
 });
 
-it.live.each(["incomplete-checkout", "setup-unverified"] as const)(
-  "reports %s on a binary terminal before any snapshot",
-  (reason) =>
+const binaryTerminalLaunchFailures = [
+  {
+    reason: "incomplete-checkout",
+    message:
+      "Checkout incomplete. Preserve partial files and verify the branch before finishing checkout.",
+  },
+  {
+    reason: "setup-unverified",
+    message: "Verify the worktree setup manually. Review the server setup error before retrying.",
+  },
+  {
+    reason: "setup-unavailable",
+    message: "Setup unavailable. Check access to the project and server state, then retry.",
+  },
+] as const;
+
+it.live.each(binaryTerminalLaunchFailures)(
+  "reports $reason on a binary terminal before any snapshot",
+  ({ reason, message }) =>
     Effect.gen(function* () {
       const cwd = "/fixture/partial";
+      const cause =
+        reason === "incomplete-checkout"
+          ? new WorktreeRecreateError({
+              worktreePath: cwd,
+              branch: "feature",
+              cause: new Error("internal details"),
+              incomplete: true,
+            })
+          : new WorktreeSetupHandoffError({
+              worktreePath: cwd,
+              cause: new Error("internal setup details"),
+              ...(reason === "setup-unverified" ? { marker: "/fixture/private-setup-record" } : {}),
+            });
       const origin = yield* websocketFixture("desktop-bootstrap", () =>
-        Stream.fail(
-          new TerminalCwdStatError({
-            cwd,
-            cause:
-              reason === "setup-unverified"
-                ? new WorktreeSetupHandoffError({
-                    worktreePath: cwd,
-                    marker: "/fixture/private-setup-record",
-                  })
-                : new WorktreeRecreateError({
-                    worktreePath: cwd,
-                    branch: "feature",
-                    cause: new Error("internal details"),
-                    incomplete: true,
-                  }),
-          }),
-        ),
+        Stream.fail(new TerminalCwdStatError({ cwd, cause })),
       );
       const socket = yield* Effect.acquireRelease(
         Effect.sync(
@@ -1851,10 +1864,7 @@ it.live.each(["incomplete-checkout", "setup-unverified"] as const)(
         type: "error",
         phase: "launch",
         reason,
-        message:
-          reason === "setup-unverified"
-            ? "Verify the worktree setup manually. Review the server setup error before retrying."
-            : "Checkout incomplete. Preserve partial files and verify the branch before finishing checkout.",
+        message,
       });
     }).pipe(Effect.scoped),
 );

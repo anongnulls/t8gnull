@@ -1387,7 +1387,7 @@ function binaryTerminalFailure(error: TerminalError, sentSnapshot: boolean) {
     ) {
       reason = "incomplete-checkout";
     } else if (error._tag === "TerminalCwdStatError" && isWorktreeSetupHandoffError(error.cause)) {
-      reason = "setup-unverified";
+      reason = error.cause.marker ? "setup-unverified" : "setup-unavailable";
     }
   }
   return { type: "error", phase: "launch", reason, message: terminalLaunchErrorMessage(reason) };

@@ -31,6 +31,8 @@ export function terminalLaunchErrorMessage(reason: unknown): string {
   switch (reason) {
     case "incomplete-checkout":
       return "Checkout incomplete. Preserve partial files and verify the branch before finishing checkout.";
+    case "setup-unavailable":
+      return "Setup unavailable. Check access to the project and server state, then retry.";
     case "setup-unverified":
       return "Verify the worktree setup manually. Review the server setup error before retrying.";
     case "missing-folder":
