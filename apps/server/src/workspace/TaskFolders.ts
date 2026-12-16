@@ -20,7 +20,11 @@ import {
   type WorktreeLayoutCommandKind,
   T3_PROJECT_FILE_NAME,
 } from "@t3tools/contracts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import {
+  hasProjectSettingsOverrides,
+  resolveProjectFileBackedSetting,
+  resolveProjectSettings,
+} from "@t3tools/shared/projectSettings";
 import { flattenTemporaryWorktreeBranchName, isTemporaryWorktreeBranch } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
@@ -48,6 +52,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { PreparingThread } from "../vcs/threadCheckout.ts";
 import {
   removeEmptyDirectory,
   type RemoveEmptyDirectoryError,
@@ -192,6 +197,11 @@ export class TaskFolders extends Context.Service<
       readonly repositoryPath: string;
       readonly startFromOrigin?: boolean | undefined;
     }) => Effect.Effect<TaskFolder, TaskFolderError>;
+    /** Checks an existing checkout without initializing or updating any submodule. */
+    readonly checkSubmodules: (
+      worktreePath: string,
+      repositoryPath?: string,
+    ) => Effect.Effect<boolean>;
     /** The task folder that is, or contains, `target`. */
     readonly find: (target: string) => Effect.Effect<TaskFolder | null, TaskFolderError>;
     /**
@@ -1237,6 +1247,100 @@ const make = Effect.gen(function* () {
     };
   });
 
+  // Layout commands own their checkouts. Inspect the same committed settings as a fresh checkout,
+  // even when sparse patterns omit the files, and never run an update while checking readiness.
+  const checkSubmodules: TaskFolders["Service"]["checkSubmodules"] = Effect.fn(
+    "TaskFolders.checkSubmodules",
+  )(
+    function* (worktreePath, repositoryPath = worktreePath) {
+      const root = yield* fileSystem.realPath(worktreePath);
+      const pending = [root];
+      let recursive = true;
+      // Inspect every checkout with its own guarded Git configuration. Recursive Git helpers
+      // could enter a child repository without applying that repository's preparation policy.
+      while (pending.length > 0) {
+        const cwd = pending.pop()!;
+        if (!(yield* isRepository(cwd))) return false;
+        const read = (...args: string[]) =>
+          gitDriver
+            .execute({ operation: "TaskFolders.checkSubmodules", cwd, args })
+            .pipe(Effect.map((result) => (result.stdoutTruncated ? null : result.stdout)));
+        // A stopped clone can already have the right HEAD but still lack its index and files.
+        const index = (yield* read("rev-parse", "--git-path", "index"))?.trimEnd();
+        if (!index || (yield* fileSystem.stat(path.resolve(cwd, index))).type !== "File")
+          return false;
+        const files = (yield* read(
+          "ls-tree",
+          "-z",
+          "--name-only",
+          "HEAD",
+          "--",
+          ".gitmodules",
+          T3_PROJECT_FILE_NAME,
+        ))?.split("\0");
+        if (!files) return false;
+        if (!recursive || !files.includes(".gitmodules")) continue;
+        if (cwd === root) {
+          const current = yield* settings.getSettings;
+          const project = hasProjectSettingsOverrides(current)
+            ? yield* projects.findActiveByWorkspaceRoot(repositoryPath)
+            : Option.none();
+          const setting = resolveProjectSettings(
+            current,
+            Option.getOrNull(project)?.projectId ?? null,
+          ).settings.worktreeSubmodules;
+          const config =
+            setting === null && files.includes(T3_PROJECT_FILE_NAME)
+              ? yield* read("show", `HEAD:${T3_PROJECT_FILE_NAME}`)
+              : "";
+          if (config === null) return false;
+          const { value: mode } = resolveProjectFileBackedSetting(
+            "worktreeSubmodules",
+            setting,
+            config ? parseT3ProjectFile(config) : null,
+          );
+          if (mode === "none") return true;
+          recursive = mode === "recursive";
+        }
+
+        // A stale declaration with no gitlink does not represent a dependency. Only follow
+        // literal paths returned by Git and reject links out of the parent checkout.
+        const modules = yield* read(
+          "config",
+          "--no-includes",
+          "-z",
+          "--blob",
+          "HEAD:.gitmodules",
+          "--list",
+        );
+        if (modules === null) return false;
+        const paths = modules.split("\0").flatMap((record) => {
+          const newline = record.indexOf("\n");
+          return newline > 0 && /^submodule\..+\.path$/i.test(record.slice(0, newline))
+            ? [record.slice(newline + 1)]
+            : [];
+        });
+        if (!paths.length) continue;
+        const links = yield* read("--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", ...paths);
+        if (links === null) return false;
+        for (const entry of links.split("\0")) {
+          if (!entry.startsWith("160000 ")) continue;
+          const child = path.resolve(cwd, entry.slice(entry.indexOf("\t") + 1));
+          if (
+            child === cwd ||
+            !isWithinRoot(path, child, cwd) ||
+            (yield* fileSystem.realPath(child)) !== child
+          )
+            return false;
+          pending.push(child);
+        }
+      }
+      return true;
+    },
+    Effect.provideService(PreparingThread, true),
+    Effect.orElseSucceed(() => false),
+  );
+
   const create: TaskFolders["Service"]["create"] = Effect.fn("TaskFolders.create")(
     function* (input) {
       const taskPlan = input.plan;
@@ -1381,6 +1485,25 @@ const make = Effect.gen(function* () {
               taskPlan.projectIsRepository && (yield* isRepository(empty.projectPath)),
           };
           yield* store.put(taskFolder);
+          const inspect = Effect.fnUntraced(function* (
+            checkout: TaskFolderCheckout,
+            progress: Pick<GitVcsDriver.CreateWorktreeProgress, "onSubmodulesFinished"> | undefined,
+          ) {
+            if (!progress?.onSubmodulesFinished) return;
+            if (!(yield* checkSubmodules(checkout.worktreePath, checkout.repositoryPath))) {
+              yield* progress.onSubmodulesFinished({
+                ok: false,
+                detail: "Review and initialize submodules left incomplete by the project layout.",
+              });
+            }
+          });
+          if (taskFolder.projectIsWorktree)
+            yield* inspect(
+              { worktreePath: taskFolder.projectPath, repositoryPath: taskFolder.projectRoot },
+              input.projectProgress,
+            );
+          for (const repository of taskFolder.repositories)
+            yield* inspect(repository, input.repositoryProgress);
           return {
             taskFolder,
             branch,
@@ -1904,6 +2027,7 @@ const make = Effect.gen(function* () {
     create,
     createForProjectFolder,
     addRepository,
+    checkSubmodules,
     find: store.findContaining,
     remove,
     removeIfTaskFolder,

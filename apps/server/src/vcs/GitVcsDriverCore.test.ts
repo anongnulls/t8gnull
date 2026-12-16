@@ -7452,8 +7452,33 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       ),
     );
 
+    it.effect.each(["HEAD", "base...HEAD"] as const)(
+      "refuses an ambiguous worktree start before creating a branch (%s)",
+      (refName) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const path = NodePath.join(yield* makeTmpDir(), "linked");
+          yield* initRepoWithCommit(cwd);
+          yield* git(cwd, ["branch", "base"]);
+          yield* git(cwd, ["commit", "--allow-empty", "-m", "later"]);
+          yield* git(cwd, ["update-ref", "refs/heads/HEAD", "base"]);
+          if (refName !== "HEAD") yield* git(cwd, ["config", "core.warnAmbiguousRefs", "false"]);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const result = yield* driver
+            .createWorktree({ cwd, path, refName, newRefName: "feature" })
+            .pipe(Effect.provideService(PreparingThread, true), Effect.result);
+          assert.isTrue(Result.isFailure(result));
+          if (Result.isFailure(result)) {
+            assert.equal(result.failure.operation, "GitVcsDriver.createWorktree.resolveStart");
+          }
+          assert.equal(yield* git(cwd, ["branch", "--list", "feature"]), "");
+          assert.isFalse(NodeFS.existsSync(path));
+        }),
+    );
+
     it.effect.each([
       "moving remote",
+      "qualified HEAD",
       "tag",
       "previous checkout",
       "commit search",
@@ -7474,6 +7499,9 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             yield* git(cwd, ["remote", "add", "origin", cwd]);
             yield* git(cwd, ["update-ref", "refs/remotes/origin/base", first]);
             refName = "origin/base";
+          } else if (scenario === "qualified HEAD") {
+            refName = "refs/heads/HEAD";
+            yield* git(cwd, ["update-ref", refName, first]);
           } else if (scenario === "tag") {
             yield* git(cwd, ["tag", "-a", "release", "-m", "release", first]);
             refName = "release";

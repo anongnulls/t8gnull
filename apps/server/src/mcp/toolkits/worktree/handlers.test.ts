@@ -45,6 +45,15 @@ import { WorktreeToolkit } from "./tools.ts";
 
 const threadId = ThreadId.make("thread:handoff");
 
+type LayoutState =
+  | "empty"
+  | "unpopulated"
+  | "initialized"
+  | "nested"
+  | "none"
+  | "top-level"
+  | "recursive";
+
 interface Modes {
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
@@ -80,11 +89,15 @@ const handoffFrom = <A, E>(
     >;
     readonly project: string;
     readonly writeLayout: Effect.Effect<void>;
-    readonly addSubmodules: (target: "single" | "project" | "tracked") => Effect.Effect<void>;
+    readonly addSubmodules: (
+      target: "single" | "project" | "tracked",
+      layout?: LayoutState,
+    ) => Effect.Effect<void>;
     readonly layoutRan: Effect.Effect<boolean>;
     readonly setupScriptRuns: ReadonlyArray<string>;
   }) => Effect.Effect<A, E, HandoffServices>,
   managedPolicy?: ManagedPolicySummary,
+  continuationPrompt?: string,
 ) => {
   const state: TaskFoldersTestState = {
     workspaceRoot: "/unset",
@@ -206,7 +219,11 @@ const handoffFrom = <A, E>(
     return yield* test({
       project,
       handoff: toolkit
-        .handle("t3_worktree_handoff", { branch: "handed-off", startFromOrigin: false })
+        .handle("t3_worktree_handoff", {
+          branch: "handed-off",
+          startFromOrigin: false,
+          ...(continuationPrompt ? { continuationPrompt } : {}),
+        })
         .pipe(
           Stream.unwrap,
           Stream.runCollect,
@@ -216,7 +233,7 @@ const handoffFrom = <A, E>(
           ),
           Effect.orDie,
         ),
-      addSubmodules: (target) =>
+      addSubmodules: (target, layout) =>
         Effect.gen(function* () {
           const sibling = path.join(tmp, "sibling");
           if (target !== "single") {
@@ -224,23 +241,66 @@ const handoffFrom = <A, E>(
             state.trackedFolders = [{ path: sibling, name: "sibling" }];
           }
           const cwd = target === "tracked" ? sibling : project;
-          const commit = (yield* run(cwd, "rev-parse", "HEAD")).stdout.trim();
-          yield* fileSystem.writeFileString(
-            path.join(cwd, ".gitmodules"),
-            '[submodule "shared"]\n\tpath = shared\n\turl = ../shared\n',
-          );
-          yield* run(cwd, "add", ".gitmodules");
-          yield* run(cwd, "update-index", "--add", "--cacheinfo", "160000", commit, "shared");
-          yield* run(
-            cwd,
-            "-c",
-            "user.email=handoff@example.test",
-            "-c",
-            "user.name=Handoff",
-            "commit",
-            "-m",
-            "add submodule",
-          );
+          const link = Effect.fnUntraced(function* (parent: string, child: string, commit: string) {
+            yield* fileSystem.writeFileString(
+              path.join(parent, ".gitmodules"),
+              `[submodule "${child}"]\n\tpath = ${child}\n\turl = ../${child}\n`,
+            );
+            yield* run(parent, "add", ".gitmodules");
+            yield* run(parent, "update-index", "--add", "--cacheinfo", "160000", commit, child);
+            yield* run(
+              parent,
+              "-c",
+              "user.email=handoff@example.test",
+              "-c",
+              "user.name=Handoff",
+              "commit",
+              "-m",
+              "add submodule",
+            );
+          });
+          let commit = (yield* run(cwd, "rev-parse", "HEAD")).stdout.trim();
+          if (layout !== undefined) {
+            const shared = path.join(tmp, "shared");
+            yield* run(tmp, "clone", "--local", "--quiet", project, shared);
+            if (layout === "top-level" || layout === "recursive" || layout === "nested") {
+              yield* link(shared, "nested", commit);
+              commit = (yield* run(shared, "rev-parse", "HEAD")).stdout.trim();
+            }
+            if (layout === "none" || layout === "top-level" || layout === "recursive") {
+              yield* fileSystem.writeFileString(
+                path.join(cwd, T3_PROJECT_FILE_NAME),
+                JSON.stringify({ worktreeSubmodules: layout }),
+              );
+              yield* run(cwd, "add", T3_PROJECT_FILE_NAME);
+            }
+          }
+          yield* link(cwd, "shared", commit);
+          if (layout !== undefined) {
+            const commands = [
+              'git worktree add -q -b "$T8GNULL_WORKTREE_BRANCH" "$T8GNULL_WORKTREE_PROJECT_PATH"',
+              'git -C ../sibling worktree add -q -b "$T8GNULL_WORKTREE_BRANCH" "$T8GNULL_WORKTREE_ROOT/sibling"',
+            ];
+            if (layout !== "empty" && layout !== "none") {
+              const root =
+                target === "tracked"
+                  ? "$T8GNULL_WORKTREE_ROOT/sibling"
+                  : "$T8GNULL_WORKTREE_PROJECT_PATH";
+              commands.push(
+                `git -C "${root}" submodule init`,
+                `git clone -q --local ${layout === "unpopulated" ? "--no-checkout " : ""}../shared "${root}/shared"`,
+              );
+              if (layout === "nested")
+                commands.push(
+                  `git -C "${root}/shared" submodule init`,
+                  `git clone -q --local ../sibling "${root}/shared/nested"`,
+                );
+            }
+            yield* fileSystem.writeFileString(
+              path.join(project, T3_PROJECT_FILE_NAME),
+              JSON.stringify({ worktreeLayout: { create: commands.join(" && ") } }),
+            );
+          }
         }).pipe(Effect.orDie),
       writeLayout: fileSystem
         .writeFileString(
@@ -320,6 +380,35 @@ it.live.each(["single", "project", "tracked"] as const)(
         assert.deepEqual(result.setupScript, { status: "skipped" });
         assert.include(result.note, "submodules");
       }),
+    ),
+);
+
+it.live.each([
+  { target: "project", layout: "empty", deferred: true },
+  { target: "tracked", layout: "empty", deferred: true },
+  { target: "project", layout: "initialized", deferred: false },
+  { target: "project", layout: "nested", deferred: false },
+  { target: "project", layout: "unpopulated", deferred: true },
+  { target: "tracked", layout: "none", deferred: false },
+  { target: "project", layout: "top-level", deferred: false },
+  { target: "tracked", layout: "recursive", deferred: true },
+] as const)(
+  "checks adopted $target submodules after an approved $layout layout",
+  ({ target, layout, deferred }) =>
+    handoffFrom(
+      fullAccess,
+      ({ project, addSubmodules, handoff, setupScriptRuns }) =>
+        Effect.gen(function* () {
+          yield* addSubmodules(target, layout);
+          yield* approveLayoutCommands(project);
+          const result = yield* handoff;
+          assert.isString(result.worktreePath, JSON.stringify(result));
+          assert.equal(result.submodulesDeferred, deferred);
+          assert.equal(result.continuation.status, deferred ? "skipped" : "scheduled");
+          assert.deepEqual(setupScriptRuns, deferred ? [] : [result.worktreePath]);
+        }),
+      undefined,
+      "Continue after checkout.",
     ),
 );
 

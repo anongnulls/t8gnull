@@ -67,6 +67,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import { requireWorktreeSubmodules } from "../workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
   approveLayoutCommands,
@@ -1478,6 +1479,148 @@ it.effect.each(["stable", "upstream/release"])(
         ),
       ),
     ),
+);
+
+it.effect.each(["single", "task project", "task child", "disabled", "without message"] as const)(
+  "holds preparation for deferred submodules in a %s checkout",
+  (scenario) => {
+    const worktreePath = "/repo-worktrees/feature";
+    const branch = "feature";
+    const child = {
+      name: "child",
+      worktreePath: worktreePath + "/child",
+      repositoryPath: "/child",
+    };
+    const plan = {
+      projectId,
+      projectRoot: project.workspaceRoot,
+      projectIsRepository: true,
+      anchor: project.workspaceRoot,
+      repositories: [],
+      trackedRepositories: [child.repositoryPath],
+      laysOutFolder: false,
+    };
+    const folder = {
+      projectId,
+      root: worktreePath,
+      projectPath: worktreePath,
+      projectRoot: project.workspaceRoot,
+      projectIsWorktree: true,
+      anchor: plan.anchor,
+      repositories: [child],
+    };
+    const task = scenario.startsWith("task");
+    const waiting = scenario === "task child" ? child.worktreePath : worktreePath;
+    let initialized = false;
+    const harness = makeHarness({
+      createWorktree: (_input, options) =>
+        Effect.gen(function* () {
+          const progress = options?.progress;
+          if (scenario === "disabled")
+            yield* progress?.onSubmodulesDisabled?.({ source: "settings" }) ?? Effect.void;
+          else
+            yield* (
+              progress?.onSubmodulesFinished?.({ ok: false, detail: "deferred" }) ?? Effect.void
+            );
+          return { worktree: { path: worktreePath, refName: branch, headSha: "abc" } };
+        }),
+      taskFolders: Layer.mock(TaskFolders.TaskFolders)({
+        plan: () => Effect.succeed(task ? plan : null),
+        find: () => Effect.succeed(task ? folder : null),
+        checkSubmodules: (path) => Effect.succeed(path !== waiting || initialized),
+        create: (input) =>
+          Effect.gen(function* () {
+            const progress =
+              scenario === "task child" ? input.repositoryProgress : input.projectProgress;
+            yield* (
+              progress?.onSubmodulesFinished?.({ ok: false, detail: "deferred" }) ?? Effect.void
+            );
+            // A ready sibling cannot undo another checkout's deferral.
+            yield* (
+              input.repositoryProgress?.onSubmodulesFinished?.({ ok: true, detail: null }) ??
+              Effect.void
+            );
+            return {
+              taskFolder: folder,
+              branch,
+              laidOutByProject: false,
+              repositoriesStartedFromOrigin: false,
+            };
+          }),
+      }),
+    });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const { threadId } = yield* launches.launch(
+        launchInput({
+          command: "launch:deferred",
+          thread: "thread:deferred",
+          ...(scenario === "without message" ? {} : { message: "Start" }),
+          workspace: { type: "worktree", baseRef: "main", branch },
+        }),
+      );
+      if (scenario === "without message") {
+        const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        yield* tracker.stream(threadId).pipe(
+          Stream.filter((snapshot) => snapshot?.phase === "failed"),
+          Stream.runHead,
+        );
+        assert.include((yield* tracker.get(threadId))?.error ?? "", "submodules");
+        const projection = yield* threads.getThreadProjection(threadId);
+        assert.equal(projection.thread.worktreePath, worktreePath);
+        assert.isEmpty(projection.runs);
+        assert.isEmpty(harness.runSetup.mock.calls);
+        return;
+      }
+      const projection = yield* preparationSettled(threadId);
+      assert.equal(projection.thread.worktreePath, worktreePath);
+      if (scenario === "task project") {
+        // Looking up the task by child must not skip the primary checkout.
+        const folders = yield* TaskFolders.TaskFolders;
+        const blocked = yield* requireWorktreeSubmodules(
+          folders,
+          child.worktreePath,
+          child.repositoryPath,
+        ).pipe(Effect.result);
+        assert.equal(blocked._tag, "Failure");
+      }
+      if (scenario === "disabled") {
+        assert.equal(projection.runs[0]?.status, "starting");
+        assert.lengthOf(harness.runSetup.mock.calls, 1);
+        return;
+      }
+      assert.equal(projection.runs[0]?.status, "failed");
+      assert.include(
+        projection.turnItems.find((item) => item.type === "error")?.failure.message ?? "",
+        "submodules",
+      );
+      assert.isEmpty(harness.runSetup.mock.calls);
+      assert.isEmpty(harness.removeWorktree.mock.calls);
+      for (const ready of [false, true]) {
+        initialized = ready;
+        const afterSequence = yield* threads.getThreadEventSequence(threadId);
+        yield* launches.retryPreparation({
+          commandId: CommandId.make(ready ? "retry:ready" : "retry:waiting"),
+          threadId,
+          runId: projection.runs[0]!.id,
+        });
+        yield* threads.streamStoredEventsFrom({ threadId, afterSequence }).pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "run.updated" &&
+              (stored.commandId?.endsWith(":release") === true ||
+                stored.event.payload.status === "failed"),
+          ),
+          Stream.runHead,
+        );
+        const retried = yield* threads.getThreadProjection(threadId);
+        assert.equal(retried.thread.worktreePath, worktreePath);
+        assert.equal(retried.runs[0]?.status, ready ? "starting" : "failed");
+        assert.lengthOf(harness.runSetup.mock.calls, ready ? 1 : 0);
+      }
+    }).pipe(Effect.provide(harness.layer));
+  },
 );
 
 it.effect("shows the fetch diagnosis when preparing a worktree from origin fails", () => {

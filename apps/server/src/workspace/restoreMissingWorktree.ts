@@ -1,5 +1,6 @@
 import {
   GitCommandError,
+  TaskFolderError,
   ThreadId,
   TerminalCwdStatError,
   type OrchestrationV2LinkOrigin,
@@ -30,6 +31,34 @@ import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { TerminalCwdRecovery } from "../terminal/Manager.ts";
+
+export const SUBMODULE_SETUP_REQUIRED =
+  "Review and initialize the required submodules in the worktree and its task repositories, then retry workspace preparation.";
+
+// Retries and recovery reuse a bound checkout instead of receiving the driver's
+// progress callbacks. Inspect the current task membership before running setup.
+export const requireWorktreeSubmodules = Effect.fn("requireWorktreeSubmodules")(function* (
+  folders: TaskFolders.TaskFolders["Service"],
+  worktreePath: string,
+  projectRoot: string,
+) {
+  const task = yield* folders.find(worktreePath);
+  const checkouts = [
+    ...(!task || task.projectIsWorktree
+      ? [
+          {
+            worktreePath: task?.projectPath ?? worktreePath,
+            repositoryPath: task?.projectRoot ?? projectRoot,
+          },
+        ]
+      : []),
+    ...(task?.repositories ?? []),
+  ];
+  for (const checkout of checkouts) {
+    if (!(yield* folders.checkSubmodules(checkout.worktreePath, checkout.repositoryPath)))
+      return yield* new TaskFolderError({ operation: "read", detail: SUBMODULE_SETUP_REQUIRED });
+  }
+});
 
 export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateError>()(
   "WorktreeRecreateError",
@@ -508,13 +537,23 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
                 ],
                 (checkout) =>
                   Effect.gen(function* () {
+                    const mark = yield* findPendingSubmodules(checkout.worktreePath);
+                    if (mark !== null) {
+                      const original = yield* fileSystem.readFileString(mark);
+                      const current = yield* checkoutIdentity(
+                        fileSystem,
+                        path,
+                        checkout.worktreePath,
+                      );
+                      if (original !== current.key)
+                        return yield* markSetupPending(worktreePath, null);
+                    }
                     if (yield* unfinishedCheckout(fileSystem, path, checkout.worktreePath))
                       yield* resumeRegistration(
                         { ...checkout, branch },
                         worktreePath,
                         retained.repositories.map((repo) => repo.worktreePath),
                       );
-                    const mark = yield* findPendingSubmodules(checkout.worktreePath);
                     if (mark !== null) yield* deferSubmodules(checkout.worktreePath, mark);
                   }),
                 { discard: true },
@@ -693,9 +732,19 @@ export const layerThreadWorktreeRestore = Layer.effect(
       if (automatic === marker) yield* fileSystem.rename(marker, blocker);
       else if (marker !== blocker) return yield* new WorktreeSetupHandoffError({ worktreePath });
       else if (yield* fileSystem.exists(automatic)) yield* fileSystem.remove(automatic);
-      const pending = yield* pendingSubmodulesMark(fileSystem, path, worktreePath);
-      if (pending !== null && (yield* fileSystem.exists(pending)))
-        yield* retirePendingSubmodules(fileSystem, path, worktreePath, pending);
+      // The blocker belongs to the task. Retire every retained member's
+      // reminder only after the blocker exists, so clearing it is sufficient.
+      const task = yield* taskFolders.find(worktreePath);
+      const roots = new Set([
+        worktreePath,
+        ...(task?.projectIsWorktree ? [task.projectPath] : []),
+        ...(task?.repositories.map((repo) => repo.worktreePath) ?? []),
+      ]);
+      for (const root of roots) {
+        const pending = yield* pendingSubmodulesMark(fileSystem, path, root);
+        if (pending !== null && (yield* fileSystem.exists(pending)))
+          yield* retirePendingSubmodules(fileSystem, path, root, pending);
+      }
       // If retirement fails, report a retryable error instead of prompting
       // manual action while a competing setup could still run.
       unpublished.delete(path.resolve(worktreePath));

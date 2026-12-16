@@ -97,7 +97,7 @@ const create = Effect.fnUntraced(function* (
 });
 
 const withHost =
-  (layoutCommandsOptIn: boolean) =>
+  (layoutCommandsOptIn: boolean, settings?: TaskFoldersTestState["settings"]) =>
   <A, E>(
     test: (
       state: TaskFoldersTestState,
@@ -109,6 +109,7 @@ const withHost =
       trackedFolders: [],
       thread: null,
       layoutCommandsOptIn,
+      settings,
     };
     return test(state).pipe(Effect.provide(layerFor(state, policy)), Effect.scoped);
   };
@@ -804,32 +805,107 @@ it.live("gives every repository one branch name when one of them already has it"
   ),
 );
 
-it.live("keeps a concurrent branch when the project start cannot be resolved", () =>
-  withState((state) =>
+it.live(
+  "checks submodules using the original repository's project override and rejects malformed declarations",
+  () =>
+    withHost(false, { projectSettingsOverrides: { [projectId]: { worktreeSubmodules: "none" } } })(
+      (state) =>
+        Effect.gen(function* () {
+          const { fileSystem, path, tmp, run, repository } = yield* fixture;
+          const project = yield* repository("shop");
+          state.workspaceRoot = project;
+          const worktreePath = path.join(tmp, "pending");
+          const taskFolders = yield* TaskFolders.TaskFolders;
+          yield* fileSystem.writeFileString(
+            path.join(project, ".gitmodules"),
+            '[submodule "shared"]\n  path = shared\n  url = ../shared\n',
+          );
+          yield* run(project, "add", ".gitmodules");
+          yield* run(
+            project,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            yield* run(project, "rev-parse", "HEAD"),
+            "shared",
+          );
+          yield* run(project, "commit", "-m", "add submodule");
+          yield* run(project, "worktree", "add", "-b", "feature", worktreePath);
+          assert.isTrue(yield* taskFolders.checkSubmodules(worktreePath, project));
+          assert.isFalse(yield* taskFolders.checkSubmodules(worktreePath));
+          assert.isFalse(yield* fileSystem.exists(path.join(worktreePath, "shared", ".git")));
+          yield* fileSystem.writeFileString(path.join(worktreePath, ".gitmodules"), "[invalid");
+          yield* run(
+            worktreePath,
+            "commit",
+            "--only",
+            "-m",
+            "malformed declaration",
+            "--",
+            ".gitmodules",
+          );
+          assert.isFalse(yield* taskFolders.checkSubmodules(worktreePath));
+        }),
+    ),
+);
+
+it.live("defers missing and unpopulated checkouts even without submodules", () =>
+  withState(() =>
     Effect.gen(function* () {
-      const { run, repository } = yield* fixture;
+      const { path, tmp, run, repository } = yield* fixture;
       const project = yield* repository("shop");
-      state.workspaceRoot = project;
-      state.trackedFolders = tracked(yield* repository("api"));
+      const worktreePath = path.join(tmp, "pending");
       const taskFolders = yield* TaskFolders.TaskFolders;
-      const plan = yield* taskFolders.plan({ projectId });
-      assert.isNotNull(plan);
-      yield* taskFolders
-        .create({
-          plan: plan!,
-          branch: "feature",
-          projectStart: { refName: "missing", baseRefName: "missing" },
-          startFromOrigin: false,
-          projectCommands: "permitted",
-          onClaimed: () => run(project, "branch", "feature").pipe(Effect.orDie, Effect.asVoid),
-        })
-        .pipe(Effect.provideService(PreparingThread, true), Effect.flip);
-      assert.equal(
-        yield* run(project, "rev-parse", "feature"),
-        yield* run(project, "rev-parse", "main"),
-      );
+      assert.isFalse(yield* taskFolders.checkSubmodules(worktreePath, project));
+      yield* run(project, "worktree", "add", "--no-checkout", "-b", "feature", worktreePath);
+      assert.isFalse(yield* taskFolders.checkSubmodules(worktreePath, project));
+      yield* run(worktreePath, "checkout");
+      assert.isTrue(yield* taskFolders.checkSubmodules(worktreePath, project));
     }),
   ),
+);
+
+it.live.each(["missing start", "missing sparse patterns"] as const)(
+  "keeps a concurrent branch after refusing checkout with %s",
+  (reason) =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, run, repository } = yield* fixture;
+        const project = yield* repository("shop");
+        if (reason === "missing sparse patterns") {
+          yield* fileSystem.writeFileString(
+            path.join(project, T3_PROJECT_FILE_NAME),
+            JSON.stringify({ worktreeSparsePatternsPath: "missing-patterns" }),
+          );
+          yield* run(project, "add", T3_PROJECT_FILE_NAME);
+          yield* run(project, "commit", "-m", "reference missing sparse patterns");
+        }
+        state.workspaceRoot = project;
+        state.trackedFolders = tracked(yield* repository("api"));
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const plan = yield* taskFolders.plan({ projectId });
+        assert.isNotNull(plan);
+        const error = yield* taskFolders
+          .create({
+            plan: plan!,
+            branch: "feature",
+            projectStart: {
+              refName: reason === "missing start" ? "missing" : "main",
+              baseRefName: "main",
+            },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+            onClaimed: () => run(project, "branch", "feature").pipe(Effect.orDie, Effect.asVoid),
+          })
+          .pipe(Effect.provideService(PreparingThread, true), Effect.flip);
+        if (reason === "missing sparse patterns") assert.include(error.detail, "missing-patterns");
+        assert.equal(
+          yield* run(project, "rev-parse", "feature"),
+          yield* run(project, "rev-parse", "main"),
+        );
+      }),
+    ),
 );
 
 it.live.each(["project", "tracked"] as const)(

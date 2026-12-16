@@ -8625,7 +8625,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         );
     if (patterns === null || patterns.exitCode !== 0) {
       return yield* new GitCommandError({
-        operation: "GitVcsDriver.createWorktree",
+        operation: "GitVcsDriver.createWorktree.readSparsePatterns",
         command: "git worktree add",
         cwd,
         detail: `${T3_PROJECT_FILE_NAME} names the sparse-checkout pattern file "${file.worktreeSparsePatternsPath}", which is not a file in ${refName}.`,
@@ -9132,14 +9132,28 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             start.slice(separator + 3) || "HEAD",
           ];
     const operation = "GitVcsDriver.createWorktree.resolveStart";
-    const result = yield* executeGitWithStableDiagnostics(operation, cwd, args);
+    // Unlike git branch, rev-parse and merge-base can warn and still return a commit.
+    // A repository setting must not hide that warning before we pin the commit.
+    const result = yield* executeGitWithStableDiagnostics(operation, cwd, [
+      "-c",
+      "core.warnAmbiguousRefs=true",
+      ...args,
+    ]);
     const commit = result.stdout.trim();
-    if (result.stdoutTruncated || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit))
+    const ambiguous = result.stderr.includes(" is ambiguous");
+    if (
+      ambiguous ||
+      result.stderrTruncated ||
+      result.stdoutTruncated ||
+      !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)
+    )
       return yield* new GitCommandError({
         operation,
         cwd,
         command: "git " + args[0],
-        detail: "The worktree start point did not resolve to a single commit.",
+        detail: ambiguous
+          ? "The worktree start point is ambiguous. Use a fully qualified ref."
+          : "The worktree start point did not resolve to a single commit.",
       });
     return commit;
   });

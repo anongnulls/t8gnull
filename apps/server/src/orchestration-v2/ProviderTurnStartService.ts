@@ -52,9 +52,10 @@ import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   makeRestoreMissingWorktree,
+  requireWorktreeSubmodules,
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
-import type * as TaskFolders from "../workspace/TaskFolders.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -435,6 +436,7 @@ export const layer: Layer.Layer<
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const worktreeRestore = yield* ThreadWorktreeRestore;
+    const taskFolders = yield* TaskFolders.TaskFolders;
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree(
       worktreeRestore.markSetupPending,
     );
@@ -1079,31 +1081,35 @@ export const layer: Layer.Layer<
         return {
           worktreeSetup: Effect.gen(function* () {
             const setupResult = yield* Effect.result(
-              worktreeRestore.runSetupOnce(
-                worktreePath,
-                Effect.gen(function* () {
-                  const setup = yield* setupScripts.runForThread({
-                    threadId: projection.thread.id,
-                    projectId: project.id,
-                    projectCwd: project.workspaceRoot,
+              requireWorktreeSubmodules(taskFolders, worktreePath, project.workspaceRoot).pipe(
+                Effect.andThen(
+                  worktreeRestore.runSetupOnce(
                     worktreePath,
-                    project,
-                    observeCompletion: {},
-                  });
-                  if (setup.status === "started" && setup.completion) {
-                    if (setup.async) {
-                      yield* setup.completion.pipe(Effect.forkDetach);
-                    } else {
-                      const { exitCode } = yield* setup.completion;
-                      if (exitCode !== 0)
-                        return yield* new WorktreeSetupScriptFailedError({
-                          worktreePath,
-                          exitCode,
-                        });
-                    }
-                  }
-                  yield* worktreeRestore.setupDone(worktreePath);
-                }),
+                    Effect.gen(function* () {
+                      const setup = yield* setupScripts.runForThread({
+                        threadId: projection.thread.id,
+                        projectId: project.id,
+                        projectCwd: project.workspaceRoot,
+                        worktreePath,
+                        project,
+                        observeCompletion: {},
+                      });
+                      if (setup.status === "started" && setup.completion) {
+                        if (setup.async) {
+                          yield* setup.completion.pipe(Effect.forkDetach);
+                        } else {
+                          const { exitCode } = yield* setup.completion;
+                          if (exitCode !== 0)
+                            return yield* new WorktreeSetupScriptFailedError({
+                              worktreePath,
+                              exitCode,
+                            });
+                        }
+                      }
+                      yield* worktreeRestore.setupDone(worktreePath);
+                    }),
+                  ),
+                ),
               ),
             );
             if (setupResult._tag === "Failure") {

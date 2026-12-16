@@ -33,6 +33,7 @@ export interface TaskFoldersTestState {
   workspaceRoot: string;
   /** Opt the test host into layout commands. Each command still needs explicit approval. */
   readonly layoutCommandsOptIn?: boolean;
+  readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
   trackedFolders: ReadonlyArray<ProjectTrackedFolder>;
   thread: { worktreePath: string | null; branch: string | null } | null;
   /** Runs after each read of an approval, in the fiber that asked. */
@@ -168,7 +169,7 @@ export const layerTaskFoldersWithGit = (
                   } as OrchestrationV2ThreadShell),
             ),
         }),
-        ServerSettings.layerTest(),
+        ServerSettings.layerTest(state.settings),
         SqlitePersistence.layerMemory,
         Layer.effect(
           VcsProcess.VcsProcess,

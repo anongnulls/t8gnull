@@ -73,6 +73,10 @@ import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
+import {
+  requireWorktreeSubmodules,
+  SUBMODULE_SETUP_REQUIRED,
+} from "../workspace/restoreMissingWorktree.ts";
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -683,7 +687,7 @@ const make = Effect.gen(function* () {
         threadId,
         branch: input.workspaceStrategy.branch ?? null,
         baseRef: reused.baseRef,
-        stages: ["setup-script", "agent"],
+        stages: ["submodules", "setup-script", "agent"],
         fiber: yield* Effect.fiber,
       });
     }
@@ -766,6 +770,7 @@ const make = Effect.gen(function* () {
             ).pipe(Effect.forkIn(preparationScope))
           : null;
       if (branchName !== null) stopBranchName = Fiber.interrupt(branchName);
+      let submodulesDeferred = false;
       if (input.workspaceStrategy.type === "worktree") {
         const taskPlan = yield* taskFolders
           .plan({ projectId: project.id, repositories: input.workspaceStrategy.repositories })
@@ -868,6 +873,20 @@ const make = Effect.gen(function* () {
         }
         yield* setupTracker.stageStatus(threadId, "checkout", "running");
         let submoduleProgressReportedAt = Number.NEGATIVE_INFINITY;
+        // Tracked repositories can complete concurrently. A later success
+        // must never clear another checkout's deferral.
+        const onSubmodulesFinished: NonNullable<
+          GitVcsDriver.CreateWorktreeProgress["onSubmodulesFinished"]
+        > = Effect.fn("ThreadLaunchService.onSubmodulesFinished")(function* ({ ok, detail }) {
+          if (submodulesDeferred) return;
+          submodulesDeferred = !ok;
+          yield* setupTracker.stageStatus(
+            threadId,
+            "submodules",
+            ok ? "done" : "warning",
+            ok ? undefined : (detail ?? "submodule checkout failed"),
+          );
+        });
         const progress: GitVcsDriver.CreateWorktreeProgress = {
           onWorktreeClaimed: (path) =>
             Effect.sync(() => {
@@ -904,13 +923,7 @@ const make = Effect.gen(function* () {
               });
             });
           },
-          onSubmodulesFinished: ({ ok, detail }) =>
-            setupTracker.stageStatus(
-              threadId,
-              "submodules",
-              ok ? "done" : "warning",
-              ok ? undefined : (detail ?? "submodule checkout failed"),
-            ),
+          onSubmodulesFinished,
         };
         const worktree =
           taskPlan === null
@@ -950,6 +963,7 @@ const make = Effect.gen(function* () {
                   startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
                   projectCommands: projectCommandsNow,
                   projectProgress: progress,
+                  repositoryProgress: { onSubmodulesFinished },
                   onClaimed: (taskFolder, claimedBranch) =>
                     Effect.sync(() => {
                       createdTaskFolder = taskFolder.root;
@@ -1013,7 +1027,28 @@ const make = Effect.gen(function* () {
           );
       } else {
         workspaceRecorded = true;
+        // A retry or restart reuses the recorded checkout. Reinspect every
+        // managed member without initializing submodules or replacing files.
+        if (worktreePath !== null) {
+          yield* requireWorktreeSubmodules(taskFolders, worktreePath, project.workspaceRoot).pipe(
+            Effect.mapError(mapError(input, "provision-worktree", threadId)),
+          );
+          yield* setupTracker.stageStatus(threadId, "submodules", "done");
+        }
       }
+
+      // Fail after binding so the operator can prepare this same workspace.
+      // The normal preparation failure path holds the queue and supports retry.
+      if (submodulesDeferred)
+        return yield* mapError(
+          input,
+          "provision-worktree",
+          threadId,
+        )(
+          runId === null
+            ? "Review and initialize the required submodules and complete any approved setup before sending a message."
+            : SUBMODULE_SETUP_REQUIRED,
+        );
 
       if (
         reused === undefined &&

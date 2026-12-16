@@ -441,6 +441,9 @@ effectIt.effect.each([
   "pruned at restore",
   "legacy Git marker",
   "legacy Git marker unavailable",
+  "legacy task marker",
+  "legacy task marker unavailable",
+  "legacy task markers on two members",
   "both markers fail",
   "replacement after both fail",
   "renamed after both fail",
@@ -475,6 +478,7 @@ effectIt.effect.each([
       scenario === "replacement after both fail" ||
       scenario === "renamed after both fail";
     const task =
+      scenario.startsWith("legacy task marker") ||
       scenario === "pruned at restore" ||
       scenario === "changed task branch" ||
       scenario === "removed task member" ||
@@ -763,11 +767,35 @@ effectIt.effect.each([
     const branch = (value: string) =>
       fs.writeFileString(path.join(admin, "HEAD"), `ref: refs/heads/${value}\n`);
     yield* branch(scenario === "wrong branch" ? "other" : "feature");
-    if (scenario === "legacy Git marker" || scenario === "legacy Git marker unavailable") {
+    if (
+      scenario === "legacy Git marker" ||
+      scenario === "legacy Git marker unavailable" ||
+      scenario.startsWith("legacy task marker")
+    ) {
       const pending = path.join(admin, "t3-submodules-pending");
       yield* fs.writeFileString(path.join(admin, "index"), "");
       yield* fs.writeFileString(pending, "");
-      if (scenario === "legacy Git marker unavailable") {
+      const second = path.join(admin + "-second", "t3-submodules-pending");
+      if (scenario === "legacy task markers on two members") {
+        const member = repo("second");
+        repositories.push(member);
+        yield* fs.makeDirectory(member.worktreePath);
+        yield* fs.makeDirectory(admin + "-second");
+        yield* fs.writeFileString(
+          path.join(member.worktreePath, ".git"),
+          "gitdir: " + admin + "-second\n",
+        );
+        yield* fs.writeFileString(
+          path.join(admin + "-second", "HEAD"),
+          "ref: refs/heads/feature\n",
+        );
+        yield* fs.writeFileString(path.join(admin + "-second", "index"), "");
+        yield* fs.writeFileString(second, "legacy");
+      }
+      if (
+        scenario === "legacy Git marker unavailable" ||
+        scenario === "legacy task marker unavailable"
+      ) {
         failServer = true;
         const error = yield* first.restore(thread).pipe(Effect.flip);
         expect(error.message).toContain("retry");
@@ -778,6 +806,8 @@ effectIt.effect.each([
       const outcome = yield* restarted.restore(thread).pipe(Effect.flip);
       expect(outcome.message).toContain("manually");
       expect(yield* fs.exists(pending)).toBe(false);
+      expect(yield* fs.exists(second)).toBe(false);
+      yield* restarted.runSetupOnce(worktreePath, Effect.die("unexpected setup")).pipe(Effect.flip);
       const manual = yield* (yield* rebuild()).pendingSetup(thread).pipe(Effect.flip);
       expect(manual.marker).toBeDefined();
       yield* fs.remove(manual.marker!);
@@ -1170,6 +1200,7 @@ function makeLocalCommandHarness(input: {
   readonly fileSystem?: FileSystem.FileSystem;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly recreatedBeforeDispatch?: boolean;
+  readonly submodulesDeferred?: boolean;
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
   readonly createdBy?: "agent" | "system";
@@ -2093,7 +2124,12 @@ function makeLocalCommandHarness(input: {
             }),
         }),
         layerWorktreeLocation(input.worktreesDir),
-        layerNoTaskFolders,
+        input.submodulesDeferred
+          ? Layer.mock(TaskFolders.TaskFolders)({
+              find: () => Effect.succeed(null),
+              checkSubmodules: () => Effect.succeed(false),
+            })
+          : layerNoTaskFolders,
         input.fileSystem === undefined
           ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
           : Layer.succeed(FileSystem.FileSystem, input.fileSystem),
@@ -2713,28 +2749,38 @@ effectIt.effect("stops provider startup when the setup handoff fails after recre
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
-effectIt.effect("runs setup for a worktree a send recreated before dispatch", () =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-sent-setup-" });
-    const worktreePath = path.join(worktreesDir, "project", "restore");
-    yield* fileSystem.makeDirectory(path.join(worktreePath, ".git"), { recursive: true });
-    const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
-    const harness = makeLocalCommandHarness({
-      text: "Continue",
-      worktreesDir,
-      worktreePath,
-      fileSystem,
-      failReadsAfterRunning: true,
-      recreatedBeforeDispatch: true,
-      runSetup,
-    });
-    yield* harness.start;
-    expect(harness.createWorktree).not.toHaveBeenCalled();
-    expect(runSetup).toHaveBeenCalledWith(expect.objectContaining({ worktreePath }));
-    expect(harness.open).toHaveBeenCalledTimes(1);
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+effectIt.effect.each([true, false])(
+  "holds restored setup while submodules are deferred: %s",
+  (submodulesDeferred) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-sent-setup-" });
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      yield* fileSystem.makeDirectory(path.join(worktreePath, ".git"), { recursive: true });
+      const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        worktreesDir,
+        worktreePath,
+        fileSystem,
+        failReadsAfterRunning: true,
+        recreatedBeforeDispatch: true,
+        submodulesDeferred,
+        runSetup,
+      });
+      yield* harness.start;
+      expect(harness.createWorktree).not.toHaveBeenCalled();
+      if (submodulesDeferred) {
+        expect(runSetup).not.toHaveBeenCalled();
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(harness.setupDone).not.toHaveBeenCalled();
+        expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+        return;
+      }
+      expect(runSetup).toHaveBeenCalledWith(expect.objectContaining({ worktreePath }));
+      expect(harness.open).toHaveBeenCalledTimes(1);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 effectIt.effect(
