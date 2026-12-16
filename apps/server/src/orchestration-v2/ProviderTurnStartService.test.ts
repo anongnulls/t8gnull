@@ -2974,6 +2974,51 @@ effectIt.live(
     }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
 );
 
+effectIt.live.each([{ branch: null }, { branch: "main" }])(
+  "allows a scratch Git repository before its first commit with recorded branch $branch",
+  ({ branch }) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped({ prefix: "scratch-git-" });
+      const worktreePath = path.join(workspaceRoot, "thread");
+      yield* fileSystem.makeDirectory(worktreePath);
+      const git = (...args: string[]) =>
+        driver.execute({ operation: "test.scratch", cwd: worktreePath, args });
+      yield* git("init", "-b", "main");
+      const context = yield* Layer.build(
+        layerTaskFoldersWithGit({
+          workspaceRoot,
+          trackedFolders: [],
+          thread: null,
+        }),
+      );
+      const folders = yield* TaskFolders.TaskFolders.pipe(Effect.provide(context));
+      for (const staged of [false, true]) {
+        if (staged) {
+          yield* fileSystem.writeFileString(path.join(worktreePath, "note.txt"), "draft");
+          yield* git("add", "note.txt");
+        }
+        const harness = makeLocalCommandHarness({
+          text: "New message",
+          workspaceRoot,
+          worktreePath,
+          fileSystem,
+          failReadsAfterRunning: true,
+          taskFolders: Layer.succeed(TaskFolders.TaskFolders, folders),
+        });
+        const projection = harness.projection();
+        harness.setProjection({ ...projection, thread: { ...projection.thread, branch } });
+        yield* harness.start;
+        expect(harness.open).toHaveBeenCalledOnce();
+        expect(harness.startRootRun).toHaveBeenCalledOnce();
+        expect(harness.createWorktree).not.toHaveBeenCalled();
+        expect(yield* fileSystem.exists(path.join(worktreePath, ".git", "index"))).toBe(staged);
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
 effectIt.effect("does not require Git in a branchless scratch folder", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;

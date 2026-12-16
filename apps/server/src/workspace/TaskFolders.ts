@@ -1269,6 +1269,28 @@ const make = Effect.gen(function* () {
           gitDriver
             .execute({ operation: "TaskFolders.checkSubmodules", cwd, args })
             .pipe(Effect.map((result) => (result.stdoutTruncated ? null : result.stdout)));
+        // A scratch thread can run git init before its first commit, with or
+        // without staged files. Never apply this exception to a gitfile, a
+        // task member or an unpopulated submodule.
+        if (
+          cwd === root &&
+          typeof source !== "string" &&
+          (yield* fileSystem.stat(path.join(cwd, ".git"))).type === "Directory"
+        ) {
+          // Resolve the ref without peeling. A ref to a missing object still
+          // has an ID and must fail the committed-tree check below.
+          const head = yield* gitDriver.execute({
+            operation: "TaskFolders.checkSubmodules",
+            cwd,
+            args: ["--git-dir=.git", "rev-parse", "--verify", "--quiet", "HEAD"],
+            allowNonZeroExit: true,
+          });
+          if (head.exitCode !== 0) {
+            if (head.exitCode !== 1 || head.stdout || head.stderr) return false;
+            const target = yield* read("--git-dir=.git", "symbolic-ref", "--quiet", "HEAD");
+            return target?.startsWith("refs/heads/") === true;
+          }
+        }
         // A stopped clone can already have the right HEAD but still lack its index and files.
         const index = (yield* read("rev-parse", "--git-path", "index"))?.trimEnd();
         if (!index || (yield* fileSystem.stat(path.resolve(cwd, index))).type !== "File")
@@ -1277,7 +1299,7 @@ const make = Effect.gen(function* () {
           "ls-tree",
           "-z",
           "--name-only",
-          "HEAD",
+          "HEAD^{commit}",
           "--",
           ".gitmodules",
           T3_PROJECT_FILE_NAME,

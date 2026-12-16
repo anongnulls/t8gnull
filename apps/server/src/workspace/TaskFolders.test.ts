@@ -904,6 +904,38 @@ it.live.each([
   ),
 );
 
+it.live(
+  "distinguishes an unborn standalone branch from incomplete linked or damaged checkouts",
+  () =>
+    withState(() =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, run, repository } = yield* fixture;
+        const project = yield* repository("shop");
+        const folders = yield* TaskFolders.TaskFolders;
+        const ready = (target: string) => folders.checkSubmodules(target, { projectId });
+        const linked = path.join(tmp, "pending");
+        yield* run(project, "worktree", "add", "--no-checkout", "-b", "feature", linked);
+        assert.isFalse(yield* ready(linked));
+        yield* run(linked, "symbolic-ref", "HEAD", "refs/heads/unborn");
+        assert.isFalse(yield* ready(linked));
+        assert.isTrue(yield* ready(project));
+        const head = yield* run(project, "rev-parse", "HEAD");
+        const tree = yield* run(project, "rev-parse", "HEAD^{tree}");
+        const gitDir = path.join(project, ".git");
+        const object = path.join(gitDir, "objects", head.slice(0, 2), head.slice(2));
+        yield* fileSystem.remove(object);
+        assert.isFalse(yield* ready(project));
+        yield* fileSystem.writeFileString(path.join(gitDir, "refs", "heads", "main"), "broken\n");
+        assert.isFalse(yield* ready(project));
+        // A tree object can satisfy ls-tree without being a valid commit.
+        yield* fileSystem.writeFileString(path.join(gitDir, "HEAD"), tree + "\n");
+        assert.isFalse(yield* ready(project));
+        yield* fileSystem.writeFileString(path.join(gitDir, "HEAD"), "invalid\n");
+        assert.isFalse(yield* ready(project));
+      }),
+    ),
+);
+
 it.live("defers missing and unpopulated checkouts even without submodules", () =>
   withState(() =>
     Effect.gen(function* () {
