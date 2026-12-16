@@ -42,7 +42,7 @@ export function checkoutOverrides(records: string, fetching: boolean): string[] 
       settings.add(key.slice(0, key.lastIndexOf(".")) + ".enabled=false");
     } else if (key.startsWith("filter.") || key.startsWith("diff.")) {
       settings.add(key + "=");
-    } else if (fetching && scope !== "system" && scope !== "global") {
+    } else if (fetching && (key.endsWith(".vcs") || (scope !== "system" && scope !== "global"))) {
       // A repository can choose its own transport or credential command. Never try it.
       return null;
     }
@@ -50,31 +50,20 @@ export function checkoutOverrides(records: string, fetching: boolean): string[] 
   return [...settings].flatMap((setting) => ["-c", setting]);
 }
 
-// GIT_ALLOW_PROTOCOL grants permission even when Git config denies it. Only pass
-// transports allowed by all three policies: Git, the parent and thread preparation.
-export const protocolPattern = "^protocol(\\.(file|http|https|ssh|git))?\\.allow$";
+// Check the expanded fetch URL, including url.*.insteadOf. A helper can be
+// requested with either <transport>::<address> or <transport>://<address>.
+export function threadTransport(url: string, inherited: string | undefined): string[] | null {
+  if (!url || /[\r\n\0]/.test(url)) return null;
+  const builtins = ["file", "http", "https", "ssh", "git"];
+  const scheme = /^([^/:]+)(::|:\/\/)/.exec(url);
+  if (scheme && (scheme[2] === "::" || !builtins.includes(scheme[1]!))) return null;
 
-export function threadProtocols(records: string, env: NodeJS.ProcessEnv): string | null {
-  const policies = new Map<string, string>();
-  const entries = records.split("\0");
-  if (entries.pop() !== "") return null;
-  for (const entry of entries) {
-    const [key, value, ...extra] = entry.split("\n");
-    if (!key || !value || extra.length || !new RegExp(protocolPattern).test(key)) return null;
-    policies.set(key, value.toLowerCase());
-  }
-  const inherited = env.GIT_ALLOW_PROTOCOL?.split(":");
-  const user = /^(true|yes|on|1)$/i.test(env.GIT_PROTOCOL_FROM_USER ?? "1");
-  return ["file", "http", "https", "ssh", "git"]
-    .filter((name) => {
-      if (inherited && !inherited.includes(name)) return false;
-      const permission =
-        policies.get(`protocol.${name}.allow`) ??
-        policies.get("protocol.allow") ??
-        (name === "file" ? "user" : "always");
-      return permission === "always" || (permission === "user" && user);
-    })
-    .join(":");
+  // A positive grant via GIT_ALLOW_PROTOCOL would override a late Git config
+  // denial. Translate the parent's restrictions to denials only. Git itself
+  // evaluates protocol.allow, protocol.<name>.allow and GIT_PROTOCOL_FROM_USER.
+  const allowed = inherited?.split(":");
+  const denied = builtins.filter((name) => allowed && !allowed.includes(name));
+  return [...denied, "ext"].flatMap((name) => ["-c", `protocol.${name}.allow=never`]);
 }
 
 // File conversion consults arbitrarily named drivers. A list of names alone can become

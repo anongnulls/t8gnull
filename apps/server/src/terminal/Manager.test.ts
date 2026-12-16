@@ -618,8 +618,10 @@ it.layer(
           const admin = path.join(baseDir, ".git", "worktrees", "feature");
           yield* fs.makeDirectory(admin, { recursive: true });
           yield* fs.writeFileString(path.join(cwd, ".git"), `gitdir: ${admin}\n`);
+          yield* fs.writeFileString(path.join(cwd, "user.txt"), "preserve");
           const error = yield* launch.pipe(Effect.flip);
           assert.equal(error._tag, "TerminalCwdStatError");
+          assert.equal(yield* fs.readFileString(path.join(cwd, "user.txt")), "preserve");
           assert.equal(creations, 0);
           assert.equal(ptyAdapter.spawnInputs.length, 0);
           expect(

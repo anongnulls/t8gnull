@@ -60,8 +60,7 @@ import {
   checkoutKeyPattern,
   checkoutOverrides,
   checkoutSnapshot,
-  protocolPattern,
-  threadProtocols,
+  threadTransport,
 } from "./threadCheckout.ts";
 import { isLocalGitRemote, withLocalGit } from "./localGit.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
@@ -295,6 +294,7 @@ interface ExecuteGitOptions {
   appendTruncationMarker?: boolean | undefined;
   keepLineCallbacksAfterTruncation?: boolean | undefined;
   progress?: GitVcsDriver.ExecuteGitProgress | undefined;
+  beforeCheckout?: Effect.Effect<void, GitCommandError>;
   writesSharedConfig?: boolean | undefined;
   pushes?: boolean | undefined;
 }
@@ -1555,10 +1555,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       index += input.args[index] === "-c" ? 2 : 1;
     }
     const subcommand = input.args[index];
-    const inherited = {
-      GIT_ALLOW_PROTOCOL: env.GIT_ALLOW_PROTOCOL,
-      GIT_PROTOCOL_FROM_USER: env.GIT_PROTOCOL_FROM_USER,
-    };
+    const inherited = env.GIT_ALLOW_PROTOCOL;
     env.GIT_ALLOW_PROTOCOL = "";
     if (
       (subcommand === "checkout" && input.args.length === index + 1) ||
@@ -1570,18 +1567,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
       if (!snapshot) return yield* unsafe();
       if (subcommand === "read-tree" && input.args[index + 1] === "-m") {
-        // Git can remove files before reporting a required conversion failure. Try the
-        // destination tree with the same configuration, but a disposable index and cwd.
+        // A two-tree update only converts changed entries. Seed the private index
+        // without checking out the old files, then rehearse that same update.
         const staging = path.join(snapshot.env.GIT_DIR, "trial");
         yield* fileSystem.makeDirectory(staging).pipe(Effect.mapError(unsafe));
-        const trial = yield* probe(
-          [...snapshot.settings, "read-tree", "--reset", "-u", input.args.at(-1)!],
-          {
-            ...snapshot.env,
-            GIT_WORK_TREE: staging,
-            GIT_INDEX_FILE: path.join(snapshot.env.GIT_DIR, "trial-index"),
-          },
+        const trialEnv = {
+          ...snapshot.env,
+          GIT_WORK_TREE: staging,
+          GIT_INDEX_FILE: path.join(snapshot.env.GIT_DIR, "trial-index"),
+        };
+        const seeded = yield* probe(
+          [...snapshot.settings, "read-tree", input.args.at(-2)!],
+          trialEnv,
         );
+        if (seeded.exitCode !== 0) return yield* unsafe();
+        const trial = yield* probe([...snapshot.settings, ...input.args], trialEnv);
         if (trial.exitCode !== 0) return yield* unsafe();
       }
       Object.assign(env, snapshot.env);
@@ -1603,21 +1603,27 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : null;
     if (!overrides) return yield* unsafe();
     if (fetching) {
-      const policy = yield* probe([
+      const remote = input.args.slice(index + 1).find((arg) => !arg.startsWith("-"));
+      if (!remote) return yield* unsafe();
+      const resolved = yield* probe([
         ...input.args.slice(0, index),
-        "config",
-        "--null",
-        "--get-regexp",
-        protocolPattern,
+        "ls-remote",
+        "--get-url",
+        "--",
+        remote,
       ]);
-      if (
-        policy.stdoutTruncated ||
-        (policy.exitCode !== 0 && !(policy.exitCode === 1 && !policy.stdout))
-      )
-        return yield* unsafe();
-      const allowed = threadProtocols(policy.stdout, inherited);
-      if (allowed === null) return yield* unsafe();
-      env.GIT_ALLOW_PROTOCOL = allowed;
+      if (resolved.exitCode !== 0 || resolved.stdoutTruncated) return yield* unsafe();
+      const denials = threadTransport(resolved.stdout.replace(/\r?\n$/, ""), inherited);
+      if (!denials) return yield* unsafe();
+      env.GIT_ALLOW_PROTOCOL = undefined;
+      // Apply denials last, including after any caller-supplied -c options.
+      return [
+        ...checkoutConfig,
+        ...overrides,
+        ...input.args.slice(0, index),
+        ...denials,
+        ...input.args.slice(index),
+      ];
     }
     const args = [...input.args];
     if (subcommand === "diff" || subcommand === "show" || subcommand === "log") {
@@ -1687,6 +1693,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           });
         // cmd wrappers truncate multiline commits; leave git.cmd handling to Node lookup.
         const executable = resolved.shell ? "git" : resolved.command;
+        if (input.beforeCheckout) yield* input.beforeCheckout;
         const child = yield* commandSpawner
           .spawn(
             ChildProcess.make(executable, spawnArgs, {
@@ -1870,6 +1877,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ? { keepLineCallbacksAfterTruncation: true }
         : {}),
       ...(options.progress ? { progress: options.progress } : {}),
+      ...(options.beforeCheckout ? { beforeCheckout: options.beforeCheckout } : {}),
       ...(options.writesSharedConfig ? { writesSharedConfig: true } : {}),
       ...(options.pushes ? { pushes: true } : {}),
     }).pipe(
@@ -8828,6 +8836,66 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
   });
 
+  const verifyRegistration = Effect.fn("verifyRegistration")(function* (
+    worktreePath: string,
+    branch: string,
+    resolveCommonDir: ReturnType<typeof readGitCommonDir>,
+  ) {
+    const operation = "GitVcsDriver.createWorktree.resume";
+    const unsafe = (cause?: unknown) =>
+      new GitCommandError({
+        operation,
+        cwd: worktreePath,
+        command: "git checkout",
+        cause,
+        detail:
+          "The interrupted worktree cannot be safely resumed. Review its registration and files.",
+      });
+    const common = yield* resolveCommonDir;
+    if (!common || (yield* readGitCommonDir(worktreePath)) !== common) return yield* unsafe();
+    const adminDir = yield* runGitStdout(operation, worktreePath, [
+      "rev-parse",
+      "--absolute-git-dir",
+    ]).pipe(
+      Effect.flatMap((dir) => fileSystem.realPath(dir.replace(/\r?\n$/, ""))),
+      Effect.mapError(unsafe),
+    );
+    if (path.dirname(adminDir) !== path.join(common, "worktrees")) return yield* unsafe();
+    const registration = yield* fileSystem
+      .readFileString(path.join(adminDir, "gitdir"))
+      .pipe(Effect.mapError(unsafe));
+    const registered = path.resolve(adminDir, registration.replace(/\r?\n$/, ""));
+    const realWorktree = yield* fileSystem.realPath(worktreePath).pipe(Effect.mapError(unsafe));
+    if (
+      (yield* fileSystem.realPath(registered).pipe(Effect.mapError(unsafe))) !==
+      path.join(realWorktree, ".git")
+    )
+      return yield* unsafe();
+    const head = yield* runGitStdout(operation, worktreePath, ["symbolic-ref", "HEAD"]);
+    if (head.replace(/\r?\n$/, "") !== `refs/heads/${branch}`) return yield* unsafe();
+    const locked = path.join(adminDir, "locked");
+    const reason = (yield* fileSystem.exists(locked).pipe(Effect.mapError(unsafe)))
+      ? (yield* fileSystem.readFileString(locked).pipe(Effect.mapError(unsafe))).trim()
+      : undefined;
+    if (
+      reason !== undefined &&
+      !/^t3-create-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(reason)
+    )
+      return yield* unsafe();
+    const stillEmpty = Effect.gen(function* () {
+      const entries = yield* fileSystem.readDirectory(worktreePath);
+      if (
+        entries.length !== 1 ||
+        entries[0] !== ".git" ||
+        (yield* fileSystem.exists(path.join(adminDir, "index"))) ||
+        (yield* fileSystem.exists(path.join(adminDir, "index.lock")))
+      )
+        return yield* unsafe();
+    }).pipe(Effect.mapError(unsafe));
+    yield* stillEmpty;
+    return { reason, stillEmpty };
+  });
+
   const createWorktree = Effect.fn("createWorktree")(function* (
     input: VcsCreateWorktreeInput,
     options: GitVcsDriver.CreateWorktreeOptions | undefined,
@@ -8919,10 +8987,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
     // Later steps run git inside the worktree, so resolve a relative path the way worktree add does.
     const worktreePath = path.resolve(input.cwd, rawWorktreePath);
+    if (options?.resumeRegistration && (newRefName || !input.path || !(yield* PreparingThread))) {
+      return yield* new GitCommandError({
+        operation: "GitVcsDriver.createWorktree.resume",
+        cwd: input.cwd,
+        command: "git checkout",
+        detail: "Resuming a registration requires a thread path and an existing branch.",
+      });
+    }
+    const resume = options?.resumeRegistration
+      ? yield* verifyRegistration(worktreePath, input.refName, resolveCommonDir)
+      : undefined;
     const lockReason =
       addHelp && `${addHelp.stdout}\n${addHelp.stderr}`.includes("--reason")
         ? `t3-create-${yield* random.uuidV4()}`
-        : undefined;
+        : resume?.reason;
 
     if (newRefName) {
       // Kept apart from the checkout so the shared-config lock only covers the tracking write.
@@ -8962,7 +9041,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const checkoutWorkers = configuredCheckoutWorkers ?? "0";
     // The cache clones a full checkout, so a sparse worktree uses Git's own checkout.
     const fastCheckout =
-      checkoutCache !== undefined && options?.fastCheckout === true && sparsePatterns === null;
+      !resume &&
+      checkoutCache !== undefined &&
+      options?.fastCheckout === true &&
+      sparsePatterns === null;
     const cacheGeneration = fastCheckout ? yield* checkoutCache.currentGeneration : 0;
     // Register before populating files so that branch- and directory-scoped filters are visible.
     const separateCheckout = sparsePatterns !== null || (yield* PreparingThread);
@@ -9008,6 +9090,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ["-c", `checkout.workers=${checkoutWorkers}`, "checkout"],
             {
               fallbackErrorDetail: "git checkout failed",
+              ...(resume ? { beforeCheckout: resume.stillEmpty } : {}),
               timeoutMs: null,
               appendTruncationMarker: true,
               keepLineCallbacksAfterTruncation: true,
@@ -9018,13 +9101,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           // A worktree without its files is no use. removeWorktree refuses a locked worktree,
           // so one that carries the lock reason is unlocked first.
           Effect.onError(() =>
-            (lockReason
-              ? releaseWorktreeRegistration(input.cwd, resolveCommonDir, lockReason, true)
-              : removeWorktree({ cwd: input.cwd, path: worktreePath, force: true })
-            ).pipe(Effect.ignore),
+            resume
+              ? Effect.void
+              : (lockReason
+                  ? releaseWorktreeRegistration(input.cwd, resolveCommonDir, lockReason, true)
+                  : removeWorktree({ cwd: input.cwd, path: worktreePath, force: true })
+                ).pipe(Effect.ignore),
           ),
         );
-    const checkout = stockCheckout.pipe(Effect.andThen(populateCheckout));
+    const checkout = resume
+      ? populateCheckout
+      : stockCheckout.pipe(Effect.andThen(populateCheckout));
     // Set inside the claim's uninterruptible region: a pending cancel still surfaces as it ends.
     let claimed = false;
     const onWorktreeClaimed = progress?.onWorktreeClaimed;
@@ -9075,8 +9162,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             )
           : Effect.void,
       ),
-      Effect.onExit(() =>
-        lockReason
+      Effect.onExit((exit) =>
+        lockReason && (!resume || Exit.isSuccess(exit))
           ? releaseWorktreeRegistration(input.cwd, resolveCommonDir, lockReason, false).pipe(
               Effect.catch((cause) =>
                 Effect.logWarning("could not unlock a created worktree", { cause }),
@@ -9272,6 +9359,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }
 
         const lockedIndex = { GIT_INDEX_FILE: lockPath };
+        const retainPrevious = executeGit(
+          "GitVcsDriver.refreshCheckedOutBranch.keepPrevious",
+          input.cwd,
+          ["update-ref", "refs/t8gnull/pre-refresh", headCommit],
+          { fallbackErrorDetail: "git failed to record the previous checkout commit" },
+        ).pipe(Effect.asVoid);
         const checkout = (from: string, to: string) =>
           executeGit(
             "GitVcsDriver.refreshCheckedOutBranch.move",
@@ -9280,6 +9373,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ["read-tree", "-m", "-u", from, to],
             {
               env: lockedIndex,
+              // Never update a rewritten branch until its previous tip is retained.
+              // Only run on the forward move, after conversion preflight succeeds.
+              ...(!isAncestor && from === headCommit ? { beforeCheckout: retainPrevious } : {}),
               // Killing a slow checkout partway through strands a half-updated working tree.
               timeoutMs: null,
               fallbackErrorDetail: "git failed to move the checkout onto the pull request head",
@@ -9289,32 +9385,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         yield* Effect.uninterruptible(
           Effect.gen(function* () {
             yield* checkout(headCommit, input.targetCommit);
-            yield* Effect.gen(function* () {
-              if (!isAncestor) {
-                // Retain the reset-away commit; rewritten remote heads no longer provide a path back.
-                yield* executeGit(
-                  "GitVcsDriver.refreshCheckedOutBranch.keepPrevious",
-                  input.cwd,
-                  ["update-ref", "refs/t8gnull/pre-refresh", headCommit],
-                  { fallbackErrorDetail: "git failed to record the previous checkout commit" },
-                );
-              }
-
-              // Moves only the branch HEAD named under the lock, and only from the commit just checked.
-              yield* executeGit(
-                "GitVcsDriver.refreshCheckedOutBranch.moveRef",
-                input.cwd,
-                [
-                  "update-ref",
-                  "-m",
-                  `refresh: moving to ${input.targetCommit}`,
-                  ...(headRef === null ? ["--no-deref", "HEAD"] : [headRef]),
-                  input.targetCommit,
-                  headCommit,
-                ],
-                { fallbackErrorDetail: "git failed to move the branch onto the pull request head" },
-              );
-            }).pipe(
+            // Moves only the branch HEAD named under the lock, and only from the commit just checked.
+            yield* executeGit(
+              "GitVcsDriver.refreshCheckedOutBranch.moveRef",
+              input.cwd,
+              [
+                "update-ref",
+                "-m",
+                `refresh: moving to ${input.targetCommit}`,
+                ...(headRef === null ? ["--no-deref", "HEAD"] : [headRef]),
+                input.targetCommit,
+                headCommit,
+              ],
+              { fallbackErrorDetail: "git failed to move the branch onto the pull request head" },
+            ).pipe(
               Effect.tapError(() => checkout(input.targetCommit, headCommit).pipe(Effect.ignore)),
             );
             yield* Effect.try({

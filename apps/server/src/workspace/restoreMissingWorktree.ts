@@ -175,20 +175,6 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
       return adminDir === null ? null : path.join(adminDir, PENDING_SUBMODULES_MARK);
     },
   );
-  const checkRegistration = Effect.fn("restoreMissingWorktree.checkRegistration")(function* (
-    worktreePath: string,
-    branch: string,
-    setupPath: string,
-  ) {
-    if (!(yield* unfinishedCheckout(fileSystem, path, worktreePath))) return;
-    yield* markSetupPending(setupPath);
-    return yield* new WorktreeRecreateError({
-      worktreePath,
-      branch,
-      incomplete: true,
-      cause: "Missing linked worktree index",
-    });
-  });
   const recordPendingSubmodules = Effect.fn("restoreMissingWorktree.recordPendingSubmodules")(
     function* (worktreePath: string) {
       const mark = yield* pendingSubmodulesMark(worktreePath);
@@ -247,6 +233,13 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
     createWorktreeOptions: GitVcsDriver.CreateWorktreeOptions,
   ) {
     const { cwd, worktreePath, branch } = input;
+    if (createWorktreeOptions.resumeRegistration) {
+      yield* gitWorkflow.createWorktree(
+        { cwd, refName: branch, path: worktreePath },
+        createWorktreeOptions,
+      );
+      return;
+    }
     yield* gitWorkflow.pruneWorktrees({ cwd });
     const localBranchNames = yield* gitWorkflow.listLocalBranchNames(cwd);
     if (localBranchNames.includes(branch)) {
@@ -285,10 +278,12 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   });
   const recreateMissingWorktree = Effect.fn("restoreMissingWorktree.recreate")(function* (
     input: Parameters<typeof addCheckout>[0],
+    resumeRegistration = false,
   ) {
     let mark: string | null = null;
     let deferred = false;
     yield* addCheckout(input, {
+      resumeRegistration,
       progress: {
         onSubmodulesFinished: ({ ok }) =>
           Effect.sync(() => {
@@ -305,7 +300,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
     }).pipe(
       // A failed or stopped post-checkout hook can leave the worktree before the claim callback.
       Effect.onError(() =>
-        mark !== null
+        mark !== null || resumeRegistration
           ? Effect.void
           : recordPendingSubmodules(input.worktreePath).pipe(Effect.ignore({ log: true })),
       ),
@@ -314,6 +309,21 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
       if (deferred) yield* deferSubmodules(input.worktreePath, mark);
       else yield* fileSystem.remove(mark, { force: true });
     }
+  });
+
+  const resumeRegistration = Effect.fn("restoreMissingWorktree.resumeRegistration")(function* (
+    input: Parameters<typeof addCheckout>[0],
+    setupPath: string,
+  ) {
+    const { worktreePath, branch } = input;
+    yield* markSetupPending(setupPath);
+    const incomplete = (cause?: unknown) =>
+      new WorktreeRecreateError({ worktreePath, branch, incomplete: true, cause });
+    const entries = yield* fileSystem.readDirectory(worktreePath).pipe(Effect.mapError(incomplete));
+    if (entries.length !== 1 || entries[0] !== ".git") return yield* incomplete("Partial checkout");
+    yield* recreateMissingWorktree(input, true).pipe(Effect.mapError(incomplete));
+    if (yield* unfinishedCheckout(fileSystem, path, worktreePath))
+      return yield* incomplete("Missing linked worktree index");
   });
 
   return Effect.fn("restoreMissingWorktree")(
@@ -373,7 +383,8 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
                 ],
                 (checkout) =>
                   Effect.gen(function* () {
-                    yield* checkRegistration(checkout.worktreePath, branch, worktreePath);
+                    if (yield* unfinishedCheckout(fileSystem, path, checkout.worktreePath))
+                      yield* resumeRegistration({ ...checkout, branch }, worktreePath);
                     const mark = yield* findPendingSubmodules(checkout.worktreePath);
                     if (mark !== null) yield* deferSubmodules(checkout.worktreePath, mark);
                   }),
@@ -392,16 +403,31 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
       const exists = yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => true));
       const leftover = exists && (yield* isLeftoverFolder(worktreePath));
       if (!(yield* isManagedWorktreePath(worktreePath))) return;
-      if (exists && !leftover) yield* checkRegistration(worktreePath, branch, worktreePath);
+      const unfinished =
+        exists && !leftover && (yield* unfinishedCheckout(fileSystem, path, worktreePath));
       const pending = exists && !leftover ? yield* findPendingSubmodules(worktreePath) : null;
       const setupOwed = exists && !leftover && checkoutsAwaitingSetup.has(worktreePath);
-      if (exists && !leftover && !pending && !setupOwed) return;
+      if (exists && !leftover && !unfinished && !pending && !setupOwed) return;
       const project = yield* projects.getById(thread.projectId).pipe(
         Effect.map(Option.getOrUndefined),
         Effect.orElseSucceed(() => undefined),
       );
-      if (project === undefined) return;
-      if (pending) {
+      if (project === undefined) {
+        if (unfinished)
+          return yield* new WorktreeRecreateError({
+            worktreePath,
+            branch,
+            incomplete: true,
+            cause: "Missing project",
+          });
+        return;
+      }
+      if (unfinished) {
+        yield* resumeRegistration(
+          { cwd: project.workspaceRoot, worktreePath, branch },
+          worktreePath,
+        );
+      } else if (pending) {
         // Preserve the setup handoff if the server stops during the marker transition.
         yield* markSetupPending(worktreePath);
         yield* deferSubmodules(worktreePath, pending).pipe(

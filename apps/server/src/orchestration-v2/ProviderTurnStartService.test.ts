@@ -419,6 +419,7 @@ effectIt.effect(
                   Layer.succeed(FileSystem.FileSystem, {
                     exists: (target: string) => Effect.succeed(files.has(target)),
                     realPath: (target: string) => Effect.succeed(normalize(target)),
+                    readDirectory: () => Effect.succeed([".git", "user.txt"]),
                     readFileString: () => Effect.succeed(`gitdir: ${admin}\n`),
                     makeDirectory: () => Effect.void,
                     writeFileString: (target: string) => Effect.sync(() => files.add(target)),
@@ -1807,6 +1808,7 @@ effectIt.effect(
       yield* git(workspaceRoot, ["tag", "origin/feature/restore", threadTip]);
 
       const expectedTips = {
+        interrupted: { tip: threadTip, file: "thread.txt", upstream: null, base: "" },
         retained: { tip: threadTip, file: "thread.txt", upstream: null, base: "" },
         // A failed removal can leave the folder behind with only dependencies inside.
         leftover: { tip: threadTip, file: "thread.txt", upstream: null, base: "" },
@@ -1897,7 +1899,40 @@ effectIt.effect(
             recursive: true,
           });
         }
-        if (scenario !== "retained" && scenario !== "leftover") {
+        if (scenario === "interrupted") {
+          yield* git(workspaceRoot, ["worktree", "prune"]);
+          yield* git(workspaceRoot, [
+            "worktree",
+            "add",
+            "--no-checkout",
+            "--lock",
+            "--reason",
+            "owner lock",
+            "--",
+            worktreePath,
+            "feature/restore",
+          ]);
+          const resume = (refName: string) =>
+            gitWorkflow.createWorktree(
+              { cwd: workspaceRoot, path: worktreePath, refName },
+              { resumeRegistration: true },
+            );
+          yield* resume("feature/restore").pipe(Effect.flip);
+          expect(yield* git(workspaceRoot, ["worktree", "list", "--porcelain"])).toContain(
+            "owner lock",
+          );
+          yield* git(workspaceRoot, ["worktree", "unlock", worktreePath]);
+          yield* resume("project-current").pipe(Effect.flip);
+          yield* git(workspaceRoot, [
+            "worktree",
+            "lock",
+            "--reason",
+            "t3-create-5d35f435-ae9a-4566-aeac-b8a155cf3075",
+            "--",
+            worktreePath,
+          ]);
+          expect(yield* fileSystem.readDirectory(worktreePath)).toEqual([".git"]);
+        } else if (scenario !== "retained" && scenario !== "leftover") {
           yield* git(workspaceRoot, ["worktree", "prune"]);
           yield* git(workspaceRoot, ["branch", "-D", "feature/restore"]);
         }
@@ -1936,6 +1971,11 @@ effectIt.effect(
         yield* harness.start;
 
         expect(harness.open).toHaveBeenCalledOnce();
+        if (scenario === "interrupted") {
+          expect(yield* git(workspaceRoot, ["worktree", "list", "--porcelain"])).not.toContain(
+            "locked",
+          );
+        }
         expect(harness.startRootRun).toHaveBeenCalledWith(
           expect.objectContaining({
             runtimePolicy: expect.objectContaining({ cwd: worktreePath }),
