@@ -16,6 +16,8 @@
       "entry": [
         // The privacy audit runs the icon checker in a separate Node process.
         "check-icons.mjs",
+        // Operators run the standalone downgrade check from the README.
+        "check-worktree-rollback.mjs",
         // TypeScript resolves this declaration for check-changed's CommonJS import.
         "ci/ci-changes.d.cts",
         // These fixture scripts are injected into a browser page by path.
