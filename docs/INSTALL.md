@@ -41,7 +41,7 @@ Install the required toolchain for your platform before cloning.
 Clone the repository and run the locked install, build, and verification commands from the repository root:
 
 ```sh
-git clone https://github.com/tenignull/t8gnull.git
+git clone https://github.com/heuraxiom/t8gnull.git
 cd t8gnull
 just install
 just check

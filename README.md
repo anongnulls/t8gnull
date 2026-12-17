@@ -2,7 +2,7 @@
 
 > **Unofficial Community Fork & Non-Affiliation Notice:** `t8gnull` is an independent, unofficial [MIT-licensed](LICENSE) community fork of [pingdotgg/t3code](https://github.com/pingdotgg/t3code) (upstream copyright T3 Tools, Inc.). It is not affiliated with, endorsed by, or sponsored by T3 Tools, Inc. or any model provider.
 
-> **100% Source-Only — Zero Prebuilt Binaries — No Official npm, PyPI, crates.io, or Homebrew Packages:** The only canonical source repository is `https://github.com/tenignull/t8gnull`. Do not install prebuilt binaries or third-party package registry listings claiming to be `t8gnull`. Verify signed Git commits and tags locally with `git verify-tag` / `git verify-commit` (never GitHub `/archive/*.tar.gz` tarballs) against the maintainer SSH signing key fingerprint `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs`.
+> **100% Source-Only — Zero Prebuilt Binaries — No Official npm, PyPI, crates.io, or Homebrew Packages:** The only canonical source repository is `https://github.com/heuraxiom/t8gnull`. Do not install prebuilt binaries or third-party package registry listings claiming to be `t8gnull`. Verify signed Git commits and tags locally with `git verify-tag` / `git verify-commit` (never GitHub `/archive/*.tar.gz` tarballs) against the maintainer SSH signing key fingerprint `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs`.
 
 Before building, [verify the baseline tag and current commit](SECURITY.md#verify-a-fresh-clone).
 
@@ -19,7 +19,7 @@ Prerequisites for building locally on macOS or Linux:
 - Linux checks need GCC, `iproute2`, `util-linux`, `strace` and permission to use user and network namespaces.
 
 ```sh
-git clone https://github.com/tenignull/t8gnull.git
+git clone https://github.com/heuraxiom/t8gnull.git
 cd t8gnull
 just install
 just build

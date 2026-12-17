@@ -17,7 +17,7 @@ interface CliArgs {
 
 function parseArgs(argv: readonly string[]): CliArgs {
   let tag = process.env.GITHUB_REF_NAME || "";
-  let repo = process.env.GITHUB_REPOSITORY || "tenignull/t8gnull";
+  let repo = process.env.GITHUB_REPOSITORY || "heuraxiom/t8gnull";
   let checksumsPath: string | undefined;
   let output: string | undefined;
 
