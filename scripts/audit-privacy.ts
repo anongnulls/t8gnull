@@ -247,7 +247,7 @@ function checkDependencies(): void {
     hash.update(file + "\0" + NodeCrypto.createHash("sha256").update(bytes).digest("hex") + "\n");
   }
   const digest = hash.digest("hex");
-  if (digest !== "76a21e27a792233225093aa6c9ece0ef737504cda637fc5bf066b975c2d63cc7") {
+  if (digest !== "5fded20245f0c9585c83ebcb8124674ed3c2da5482b59a1d2ed9dc2127bafcee") {
     throw new Error(
       "Dependency inputs changed. Review lockfile and manifests before updating the pin. SHA-256 " +
         digest,

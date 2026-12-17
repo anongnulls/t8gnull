@@ -4211,7 +4211,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     description:
       "t8gnull is a privacy-first, zero-egress desktop and server interface for local coding agents.",
     license: "MIT AND LGPL-2.1-or-later AND OFL-1.1 AND CC-BY-4.0",
-    homepage: "https://github.com/tenignull/t8gnull",
+    homepage: "https://github.com/heuraxiom/t8gnull",
     author: "t8gnull contributors",
     main: "apps/desktop/dist-electron/boot.cjs",
     build: yield* createBuildConfig(

@@ -7,7 +7,7 @@ On macOS use Xcode Command Line Tools and `sandbox-exec`, plus Rust with Cargo a
 Linux checks need GCC, `iproute2`, `util-linux`, `strace` and permission to use user and network namespaces.
 
 ```sh
-git clone https://github.com/tenignull/t8gnull.git
+git clone https://github.com/heuraxiom/t8gnull.git
 cd t8gnull
 just install
 just build

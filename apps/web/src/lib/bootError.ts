@@ -1,8 +1,8 @@
 import type { DesktopBridge } from "@t3tools/contracts";
 
 const FALLBACK_TRIAGE_COMMAND = "t8gnull --version";
-const BUILD_INSTRUCTIONS_URL = "https://github.com/tenignull/t8gnull#readme";
-const REPORTING_GUIDE_URL = "https://github.com/tenignull/t8gnull/security/policy";
+const BUILD_INSTRUCTIONS_URL = "https://github.com/heuraxiom/t8gnull#readme";
+const REPORTING_GUIDE_URL = "https://github.com/heuraxiom/t8gnull/security/policy";
 const LAST_FAILURE_KEY = "t8gnull:boot-failed-at";
 const REPEAT_FAILURE_MS = 5 * 60_000;
 const MAX_CAUSES = 3;
